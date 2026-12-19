@@ -1,0 +1,18 @@
+{
+  "preset": "mist",
+  "arrowSize": 22.0,
+  "trailWidth": 10.5,
+  "trailDurationMs": 175.0,
+  "trailOpacity": 0.42,
+  "arrowOpacity": 0.94,
+  "morphStartSpeed": 240.0,
+  "morphFullSpeed": 1050.0,
+  "morphInMs": 42.0,
+  "morphOutMs": 105.0,
+  "hideSystemArrow": true,
+  "pauseInFullscreen": true,
+  "clickPulse": true,
+  "glowStrength": 0.18,
+  "customColor": "#DCE4F0",
+  "customAccent": "#7EC8FF"
+}
