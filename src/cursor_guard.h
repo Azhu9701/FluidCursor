@@ -58,7 +58,7 @@ private:
     void SetCursorsHidden(bool hide);
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
     bool IsFullscreenAppActive() const;
-    bool IsHighBandOrElevatedWindow(HWND rootHwnd) const;
+    bool IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows);
 
     std::array<HCURSOR, kSlotCount> transparentCursors_{};
@@ -67,9 +67,11 @@ private:
 
     bool initialized_ = false;
     bool selfElevated_ = false;
+    bool selfUIAccess_ = false;
     bool cursorsHidden_ = false;
     bool occludedState_ = false;
     bool cachedZOrderOccluded_ = false;
+    HWND cachedHit_ = nullptr;
     HWND cachedHitRoot_ = nullptr;
     bool cachedHitHighBand_ = false;
     ULONGLONG lastZOrderPollMs_ = 0;

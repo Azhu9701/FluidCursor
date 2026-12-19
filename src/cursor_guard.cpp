@@ -42,23 +42,56 @@ bool IsOwnOverlay(HWND hwnd, const std::vector<HWND>& overlays) {
     return false;
 }
 
-bool IsProcessElevated(HANDLE hProc) {
+struct TokenPrivilegeInfo {
+    bool elevated = false;
+    bool uiAccess = false;
+    DWORD integrityRid = SECURITY_MANDATORY_MEDIUM_RID;
+};
+
+TokenPrivilegeInfo QueryTokenPrivileges(HANDLE hProc) {
+    TokenPrivilegeInfo info{};
     HANDLE hToken = nullptr;
     if (!OpenProcessToken(hProc, TOKEN_QUERY, &hToken)) {
-        return false;
+        return info;
     }
+
     TOKEN_ELEVATION elev{};
     DWORD retLen = 0;
-    bool elevated = false;
     if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &retLen)) {
-        elevated = (elev.TokenIsElevated != 0);
+        info.elevated = (elev.TokenIsElevated != 0);
     }
+
+    DWORD uiAccess = 0;
+    if (GetTokenInformation(hToken, TokenUIAccess, &uiAccess, sizeof(uiAccess), &retLen)) {
+        info.uiAccess = (uiAccess != 0);
+    }
+
+    BYTE ilBuf[256]{};
+    if (GetTokenInformation(hToken, TokenIntegrityLevel, ilBuf, sizeof(ilBuf), &retLen)) {
+        auto* til = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(ilBuf);
+        if (til && til->Label.Sid) {
+            UCHAR subAuthCount = *GetSidSubAuthorityCount(til->Label.Sid);
+            if (subAuthCount > 0) {
+                info.integrityRid = *GetSidSubAuthority(til->Label.Sid, subAuthCount - 1);
+            }
+        }
+    }
+
     CloseHandle(hToken);
-    return elevated;
+    return info;
 }
 
 bool EqualsIgnoreCase(const wchar_t* a, const wchar_t* b) {
     return _wcsicmp(a, b) == 0;
+}
+
+bool ContainsIgnoreCase(const wchar_t* haystack, const wchar_t* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    const size_t nLen = wcslen(needle);
+    for (const wchar_t* p = haystack; *p; ++p) {
+        if (_wcsnicmp(p, needle, nLen) == 0) return true;
+    }
+    return false;
 }
 
 bool IsHighBandClassName(const wchar_t* cls) {
@@ -75,10 +108,29 @@ bool IsHighBandClassName(const wchar_t* cls) {
         L"TaskListThumbnailWnd",
         L"MultitaskingViewFrame",
         L"ForegroundStaging",
-        L"#32768"
+        L"#32768",
+        // Windows native & third-party IME candidate/toolbar windows
+        L"CiceroUIWndFrame",
+        L"MSCTFIME UI",
+        L"IME",
+        L"Microsoft.IME.UIManager.CandidateWindow.Host",
+        L"Microsoft.IME.CandidateWindow.View",
+        L"SoPY_Comp",
+        L"SoPY_Status",
+        L"Sogou_Candidate",
+        L"WeTypeCandidateWindow",
+        L"Weasel"
     };
     for (const wchar_t* k : kClasses) {
         if (EqualsIgnoreCase(cls, k)) return true;
+    }
+    // Catch IME candidate window variants across Windows builds and third-party Chinese IMEs
+    if (ContainsIgnoreCase(cls, L"CandidateWindow") ||
+        ContainsIgnoreCase(cls, L"IME.UIManager") ||
+        ContainsIgnoreCase(cls, L"SoPY_") ||
+        ContainsIgnoreCase(cls, L"WeType") ||
+        ContainsIgnoreCase(cls, L"Sogou")) {
+        return true;
     }
     return false;
 }
@@ -94,7 +146,22 @@ bool IsHighBandProcessName(const wchar_t* exeName) {
         L"ScreenClippingHost.exe",
         L"LockApp.exe",
         L"CredentialUIBroker.exe",
-        L"ConsentUI.exe"
+        L"ConsentUI.exe",
+        // Native Windows & popular Chinese IME host processes (run in ZBID_UIACCESS / high band)
+        L"ChsIME.exe",
+        L"ChtIME.exe",
+        L"JpnIME.exe",
+        L"KorIME.exe",
+        L"ctfmon.exe",
+        L"TabTip.exe",
+        L"SogouCloud.exe",
+        L"SGTool.exe",
+        L"WeType.exe",
+        L"WeTypeService.exe",
+        L"WeTypeRenderer.exe",
+        L"QQPYUser.exe",
+        L"BaiduIME.exe",
+        L"WeaselServer.exe"
     };
     for (const wchar_t* k : kProcs) {
         if (EqualsIgnoreCase(exeName, k)) return true;
@@ -135,7 +202,9 @@ bool CursorGuard::Initialize() {
     // Start from clean Windows cursors so we capture genuine native originals
     EmergencyRestoreSystemCursors();
 
-    selfElevated_ = IsProcessElevated(GetCurrentProcess());
+    auto selfPriv = QueryTokenPrivileges(GetCurrentProcess());
+    selfElevated_ = selfPriv.elevated;
+    selfUIAccess_ = selfPriv.uiAccess;
 
     for (size_t i = 0; i < kSlotCount; ++i) {
         HCURSOR shared = LoadCursorW(nullptr, kSlots[i].idcId);
@@ -266,30 +335,40 @@ bool CursorGuard::IsFullscreenAppActive() const {
            wr.bottom >= mi.rcMonitor.bottom;
 }
 
-bool CursorGuard::IsHighBandOrElevatedWindow(HWND rootHwnd) const {
-    if (!rootHwnd) return false;
+bool CursorGuard::IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const {
+    if (!rootHwnd && !hitHwnd) return false;
 
     wchar_t cls[128]{};
-    if (GetClassNameW(rootHwnd, cls, 128) > 0) {
+    if (hitHwnd && GetClassNameW(hitHwnd, cls, 128) > 0) {
+        if (IsHighBandClassName(cls)) {
+            return true;
+        }
+    }
+    if (rootHwnd && rootHwnd != hitHwnd && GetClassNameW(rootHwnd, cls, 128) > 0) {
         if (IsHighBandClassName(cls)) {
             return true;
         }
     }
 
+    HWND checkHwnd = rootHwnd ? rootHwnd : hitHwnd;
     DWORD pid = 0;
-    GetWindowThreadProcessId(rootHwnd, &pid);
+    GetWindowThreadProcessId(checkHwnd, &pid);
     if (pid == 0 || pid == GetCurrentProcessId()) {
         return false;
     }
 
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) {
+        // Access denied indicates a protected / UIAccess / elevated system process (e.g. ChsIME, UAC, admin apps)
         return (GetLastError() == ERROR_ACCESS_DENIED);
     }
 
     bool highBandOrElevated = false;
 
-    if (!selfElevated_ && IsProcessElevated(hProc)) {
+    auto priv = QueryTokenPrivileges(hProc);
+    if ((!selfElevated_ && priv.elevated) ||
+        (!selfUIAccess_ && priv.uiAccess) ||
+        (!selfElevated_ && priv.integrityRid >= SECURITY_MANDATORY_HIGH_RID)) {
         highBandOrElevated = true;
     }
 
@@ -318,9 +397,10 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
         HWND hitRoot = GetAncestor(hit, GA_ROOT);
         if (!hitRoot) hitRoot = hit;
         if (!IsOwnOverlay(hitRoot, overlayWindows)) {
-            if (hitRoot != cachedHitRoot_) {
+            if (hit != cachedHit_ || hitRoot != cachedHitRoot_) {
+                cachedHit_ = hit;
                 cachedHitRoot_ = hitRoot;
-                cachedHitHighBand_ = IsHighBandOrElevatedWindow(hitRoot);
+                cachedHitHighBand_ = IsHighBandOrElevatedWindow(hit, hitRoot);
             }
             if (cachedHitHighBand_) {
                 return true;
