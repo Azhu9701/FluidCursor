@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "cursor_guard.h"
 #include <deque>
 #include <vector>
 #include <cstdint>
@@ -20,38 +21,42 @@ struct MotionSnapshot {
     float headY = 0.0f;
     float dpiScale = 1.0f;
 
-    // Core morph state: 0 = crisp Skydive arrow, 1 = fully melted into fluid trail
+    // Velocity morph state: 0 = crisp cursor shape, 1 = fully melted into fluid trail
     float morph = 0.0f;
     float arrowAngle = -2.02458f; // Radians; rest angle ~ -116 deg (upper-left)
     float speedDip = 0.0f;        // Smoothed speed in DIPs/sec
-    float clickScale = 1.0f;      // Subtle press feedback scale
+    float clickScale = 1.0f;      // Combined click spring + subtle shape-switch breath scale
     float clickPulse = 0.0f;      // 0..1 expanding click ripple progress (0 = none)
     float clickX = 0.0f;
     float clickY = 0.0f;
 
+    // Cross-shape smooth SDF transition state
+    int prevShape = 0;            // CursorShape integer ID
+    int currShape = 0;            // CursorShape integer ID
+    float shapeBlend = 1.0f;      // Eased blend factor [0..1]: 0 = prevShape, 1 = currShape
+
     // Resampled smooth Catmull-Rom ribbon nodes (index 0 = head, back = tail)
     std::vector<TrailNode> trail;
 
-    // Bounding box in virtual screen physical pixels covering arrow + trail + glow
+    // Bounding box in virtual screen physical pixels covering cursor + trail + glow
     float minX = 0.0f;
     float minY = 0.0f;
     float maxX = 0.0f;
     float maxY = 0.0f;
 
-    // True when motion, morph, trail, and click animations have completely settled
+    // True when motion, velocity morph, shape transition, trail, and click animations have settled
     bool isIdle = true;
 };
 
 class MotionEngine {
 public:
     static constexpr size_t kMaxShaderTrailPoints = 48;
-    // Standard upper-left pointer orientation (-116 deg in screen Y-down coords:
-    // +x = right, +y = down; upper-left has dx < 0, dy < 0 -> ~ -2.025 rad)
+    // Standard upper-left pointer orientation (-116 deg in screen Y-down coords)
     static constexpr float kRestAngleRad = -2.0245819f;
 
     MotionEngine();
 
-    void Reset(float x, float y, double nowSec, float dpiScale);
+    void Reset(float x, float y, double nowSec, float dpiScale, CursorShape shape = CursorShape::Arrow);
 
     // Record high-frequency pointer sample (physical pixels, QPC seconds)
     void PushSample(float x, float y, double nowSec);
@@ -59,8 +64,13 @@ public:
     // Notify mouse button down/up for subtle tactile feedback
     void OnMouseButton(bool down, float x, float y, double nowSec);
 
-    // Advance physics/morph state machine and produce render snapshot
-    MotionSnapshot Step(double nowSec, float dpiScale, const AppConfig& cfg, bool showArrow);
+    // Advance physics, velocity morph, and cross-shape morphing state machine
+    MotionSnapshot Step(
+        double nowSec,
+        float dpiScale,
+        const AppConfig& cfg,
+        bool showCursorShape,
+        CursorShape targetShape = CursorShape::Arrow);
 
 private:
     struct RawSample {
@@ -104,6 +114,11 @@ private:
     float moveDirY_ = -0.89879f;
     float moveAngle_ = kRestAngleRad;
     float renderAngle_ = kRestAngleRad;
+
+    // Cross-shape smooth morph state
+    CursorShape prevShape_ = CursorShape::Arrow;
+    CursorShape currShape_ = CursorShape::Arrow;
+    float shapeBlendRaw_ = 1.0f;
 
     bool buttonDown_ = false;
     float clickScale_ = 1.0f;

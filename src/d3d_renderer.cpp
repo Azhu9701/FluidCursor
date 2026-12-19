@@ -171,10 +171,11 @@ bool D3DRenderer::CreateDeviceAndPipeline() {
     // Compile embedded HLSL shaders
     ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
     UINT compileFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    const std::string hlslSrc = GetFluidCursorHLSL();
 
     hr = D3DCompile(
-        kFluidCursorHLSL,
-        std::strlen(kFluidCursorHLSL),
+        hlslSrc.c_str(),
+        hlslSrc.size(),
         "FluidCursor.hlsl",
         nullptr,
         nullptr,
@@ -193,8 +194,8 @@ bool D3DRenderer::CreateDeviceAndPipeline() {
 
     errBlob.Reset();
     hr = D3DCompile(
-        kFluidCursorHLSL,
-        std::strlen(kFluidCursorHLSL),
+        hlslSrc.c_str(),
+        hlslSrc.size(),
         "FluidCursor.hlsl",
         nullptr,
         nullptr,
@@ -480,6 +481,11 @@ void D3DRenderer::FillConstantBuffer(
     const size_t nodeCount = std::min(snap.trail.size(), MotionEngine::kMaxShaderTrailPoints);
     cb.styleParams[2] = static_cast<float>(nodeCount);
     cb.styleParams[3] = 0.0f;
+
+    cb.shapeState[0] = static_cast<float>(snap.prevShape);
+    cb.shapeState[1] = static_cast<float>(snap.currShape);
+    cb.shapeState[2] = snap.shapeBlend;
+    cb.shapeState[3] = 0.0f;
 
     cb.arrowFillColor[0] = theme.arrowFill.r;
     cb.arrowFillColor[1] = theme.arrowFill.g;
@@ -825,6 +831,166 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
         }
     }
 
+    context_->Unmap(staging.Get(), 0);
+    return SaveBGRA32ToPng(outPngPath, totalW, totalH, finalImg);
+}
+
+bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const AppConfig& baseCfg) {
+    if (!device_ || !context_) return false;
+
+    // 5 columns x 4 rows showcase (3.0x enlarged crisp SDF inspection):
+    // Row 0 (Dark Mist):    Arrow, Hand, IBeam, ResizeH, ResizeV
+    // Row 1 (Light Mist):   ResizeNWSE, ResizeNESW, Cross, MoveAll, Hand (Skydive)
+    // Row 2 (Dark Skydive): Arrow -> Hand smooth morph at t = 0.0, 0.25, 0.50, 0.75, 1.0
+    // Row 3 (Dark Skydive): Arrow -> IBeam (0.0, 0.35, 0.70, 1.0) + ResizeH->ResizeNWSE (0.5)
+    const UINT cellW = 240;
+    const UINT cellH = 220;
+    const UINT cols = 5;
+    const UINT rows = 4;
+    const UINT totalW = cellW * cols;
+    const UINT totalH = cellH * rows;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = totalW;
+    td.Height = totalH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> rtTex;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &rtTex))) return false;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(device_->CreateRenderTargetView(rtTex.Get(), nullptr, &rtv))) return false;
+
+    D3D11_TEXTURE2D_DESC stageDesc = td;
+    stageDesc.Usage = D3D11_USAGE_STAGING;
+    stageDesc.BindFlags = 0;
+    stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&stageDesc, nullptr, &staging))) return false;
+
+    const float clearZero[4] = { 0, 0, 0, 0 };
+    ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
+    context_->OMSetRenderTargets(1, rtvs, nullptr);
+    context_->ClearRenderTargetView(rtv.Get(), clearZero);
+
+    D3D11_VIEWPORT vp{ 0, 0, static_cast<float>(totalW), static_cast<float>(totalH), 0, 1 };
+    context_->RSSetViewports(1, &vp);
+
+    struct CellSpec {
+        ThemePreset preset;
+        uint8_t bgR, bgG, bgB;
+        int prevShape, currShape;
+        float blend;
+    };
+
+    const CellSpec grid[rows][cols] = {
+        {
+            { ThemePreset::Mist,    17, 18, 21, 0, 0, 1.0f }, // Arrow
+            { ThemePreset::Mist,    17, 18, 21, 1, 1, 1.0f }, // Hand
+            { ThemePreset::Mist,    17, 18, 21, 2, 2, 1.0f }, // IBeam
+            { ThemePreset::Mist,    17, 18, 21, 3, 3, 1.0f }, // ResizeH
+            { ThemePreset::Mist,    17, 18, 21, 4, 4, 1.0f }, // ResizeV
+        },
+        {
+            { ThemePreset::Mist,     246, 248, 251, 5, 5, 1.0f }, // ResizeNWSE
+            { ThemePreset::Mist,     246, 248, 251, 6, 6, 1.0f }, // ResizeNESW
+            { ThemePreset::Mist,     246, 248, 251, 7, 7, 1.0f }, // Cross
+            { ThemePreset::Mist,     246, 248, 251, 8, 8, 1.0f }, // MoveAll
+            { ThemePreset::Obsidian, 246, 248, 251, 1, 1, 1.0f }, // Hand Obsidian on Light
+        },
+        {
+            { ThemePreset::Skydive, 15, 20, 29, 0, 1, 0.00f }, // Arrow -> Hand 0%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 1, 0.25f }, // Arrow -> Hand 25%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 1, 0.50f }, // Arrow -> Hand 50%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 1, 0.75f }, // Arrow -> Hand 75%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 1, 1.00f }, // Arrow -> Hand 100%
+        },
+        {
+            { ThemePreset::Skydive, 15, 20, 29, 0, 2, 0.00f }, // Arrow -> IBeam 0%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 2, 0.35f }, // Arrow -> IBeam 35%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 2, 0.70f }, // Arrow -> IBeam 70%
+            { ThemePreset::Skydive, 15, 20, 29, 0, 2, 1.00f }, // Arrow -> IBeam 100%
+            { ThemePreset::Skydive, 15, 20, 29, 3, 5, 0.50f }, // ResizeH -> ResizeNWSE 50% (22.5 deg)
+        }
+    };
+
+    const float dpi = 3.2f; // Giant magnified SDF quality audit
+    for (UINT r = 0; r < rows; ++r) {
+        for (UINT c = 0; c < cols; ++c) {
+            const auto& sp = grid[r][c];
+            AppConfig cfg = baseCfg;
+            cfg.preset = sp.preset;
+
+            MotionSnapshot snap{};
+            snap.dpiScale = dpi;
+            snap.headX = static_cast<float>(c * cellW + cellW / 2);
+            snap.headY = static_cast<float>(r * cellH + cellH / 2 - ((sp.currShape == 1 || sp.currShape == 0) ? 24 : 0));
+            snap.morph = 0.0f;
+            snap.arrowAngle = MotionEngine::kRestAngleRad;
+            snap.clickScale = 1.0f;
+            snap.prevShape = sp.prevShape;
+            snap.currShape = sp.currShape;
+            snap.shapeBlend = sp.blend;
+            snap.minX = static_cast<float>(c * cellW + 4);
+            snap.minY = static_cast<float>(r * cellH + 4);
+            snap.maxX = static_cast<float>((c + 1) * cellW - 4);
+            snap.maxY = static_cast<float>((r + 1) * cellH - 4);
+
+            FrameCBData cb{};
+            FillConstantBuffer(cb, 0, 0, static_cast<float>(totalW), static_cast<float>(totalH), snap, cfg, true);
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(context_->Map(frameCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, &cb, sizeof(cb));
+                context_->Unmap(frameCB_.Get(), 0);
+            }
+
+            ID3D11Buffer* cbs[] = { frameCB_.Get() };
+            context_->VSSetShader(vs_.Get(), nullptr, 0);
+            context_->VSSetConstantBuffers(0, 1, cbs);
+            context_->PSSetShader(ps_.Get(), nullptr, 0);
+            context_->PSSetConstantBuffers(0, 1, cbs);
+            float blendFactor[4] = { 0, 0, 0, 0 };
+            context_->OMSetBlendState(blendState_.Get(), blendFactor, 0xFFFFFFFF);
+            context_->RSSetState(rastState_.Get());
+            context_->IASetInputLayout(nullptr);
+            context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context_->Draw(4, 0);
+        }
+    }
+
+    context_->CopyResource(staging.Get(), rtTex.Get());
+    D3D11_MAPPED_SUBRESOURCE readMap{};
+    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &readMap))) return false;
+
+    std::vector<uint8_t> finalImg(totalW * totalH * 4, 255);
+    const uint8_t* srcBytes = static_cast<const uint8_t*>(readMap.pData);
+    for (UINT y = 0; y < totalH; ++y) {
+        UINT r = std::min(y / cellH, rows - 1);
+        const uint8_t* rowSrc = srcBytes + y * readMap.RowPitch;
+        for (UINT x = 0; x < totalW; ++x) {
+            UINT c = std::min(x / cellW, cols - 1);
+            bool border = (x % cellW == 0) || (y % cellH == 0);
+            float bgB = border ? 75.0f : static_cast<float>(grid[r][c].bgB);
+            float bgG = border ? 80.0f : static_cast<float>(grid[r][c].bgG);
+            float bgR = border ? 90.0f : static_cast<float>(grid[r][c].bgR);
+
+            float sB = static_cast<float>(rowSrc[x * 4 + 0]);
+            float sG = static_cast<float>(rowSrc[x * 4 + 1]);
+            float sR = static_cast<float>(rowSrc[x * 4 + 2]);
+            float sA = static_cast<float>(rowSrc[x * 4 + 3]) / 255.0f;
+
+            size_t idx = (y * totalW + x) * 4;
+            finalImg[idx + 0] = static_cast<uint8_t>(std::clamp(sB + bgB * (1.0f - sA), 0.0f, 255.0f));
+            finalImg[idx + 1] = static_cast<uint8_t>(std::clamp(sG + bgG * (1.0f - sA), 0.0f, 255.0f));
+            finalImg[idx + 2] = static_cast<uint8_t>(std::clamp(sR + bgR * (1.0f - sA), 0.0f, 255.0f));
+            finalImg[idx + 3] = 255;
+        }
+    }
     context_->Unmap(staging.Get(), 0);
     return SaveBGRA32ToPng(outPngPath, totalW, totalH, finalImg);
 }

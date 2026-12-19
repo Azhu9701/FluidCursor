@@ -54,17 +54,23 @@ public:
         return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
     }
 
-    int Run(HINSTANCE hInstance, const std::wstring& previewOutPath) {
+    int Run(HINSTANCE hInstance, const std::wstring& previewOutPath, const std::wstring& shapesOutPath) {
         hInstance_ = hInstance;
         std::wstring cfgPath = GetExeDirectory() + L"\\config.json";
         configMgr_ = std::make_unique<ConfigManager>(cfgPath);
         configMgr_->Load();
 
-        // Offline GPU visual verification mode (--render-preview <pngPath>)
-        if (!previewOutPath.empty()) {
+        // Offline GPU visual verification modes
+        if (!previewOutPath.empty() || !shapesOutPath.empty()) {
             D3DRenderer renderer;
             if (!renderer.Initialize(hInstance)) return 2;
-            bool ok = renderer.RenderVerificationSheet(previewOutPath, configMgr_->Get());
+            bool ok = true;
+            if (!previewOutPath.empty()) {
+                ok = ok && renderer.RenderVerificationSheet(previewOutPath, configMgr_->Get());
+            }
+            if (!shapesOutPath.empty()) {
+                ok = ok && renderer.RenderShapesShowcase(shapesOutPath, configMgr_->Get());
+            }
             renderer.Shutdown();
             return ok ? 0 : 3;
         }
@@ -420,6 +426,7 @@ private:
         }
 
         CursorControlMode prevMode = CursorControlMode::Suspended;
+        CursorShape prevShape = CursorShape::Arrow;
         POINT lastSeenPt = initPt;
         bool needFinalStaticFrame = true;
         ULONGLONG lastHotReloadCheckMs = GetTickCount64();
@@ -498,33 +505,35 @@ private:
                 !menuOpen_.load(std::memory_order_acquire);
 
             auto overlays = renderer.GetOverlayWindows();
-            CursorControlMode mode = cursorGuard.Update(
+            CursorGuardState guard = cursorGuard.Update(
                 effectiveEnabled,
                 activeCfg.hideSystemArrow,
                 activeCfg.pauseInFullscreen,
                 curPt,
                 overlays);
 
-            if (mode != prevMode) {
-                prevMode = mode;
+            if (guard.mode != prevMode || guard.shape != prevShape) {
+                prevMode = guard.mode;
+                prevShape = guard.shape;
                 needFinalStaticFrame = true;
-                if (mode == CursorControlMode::Suspended) {
+                if (guard.mode == CursorControlMode::Suspended) {
                     motion.Reset(
                         static_cast<float>(curPt.x),
                         static_cast<float>(curPt.y),
                         nowSec,
-                        renderer.GetDpiScaleAt(curPt));
+                        renderer.GetDpiScaleAt(curPt),
+                        guard.shape);
                 }
             }
 
-            bool visible = (mode != CursorControlMode::Suspended);
-            bool showArrow = (mode == CursorControlMode::CustomArrowAndTrail);
+            bool visible = (guard.mode != CursorControlMode::Suspended);
+            bool showCursorShape = (guard.mode == CursorControlMode::CustomCursorAndTrail);
 
             float dpiScale = renderer.GetDpiScaleAt(curPt);
-            MotionSnapshot snap = motion.Step(nowSec, dpiScale, activeCfg, showArrow);
+            MotionSnapshot snap = motion.Step(nowSec, dpiScale, activeCfg, showCursorShape, guard.shape);
 
             if (!snap.isIdle || needFinalStaticFrame) {
-                renderer.RenderFrame(snap, activeCfg, showArrow, visible);
+                renderer.RenderFrame(snap, activeCfg, showCursorShape, visible);
                 needFinalStaticFrame = false;
 
                 if (!snap.isIdle && visible) {
@@ -533,8 +542,8 @@ private:
                 }
             } else {
                 // Zero-CPU / Zero-GPU idle sleep: wake instantly on any Raw Input mouse movement,
-                // or check periodically (60ms) for cursor shape changes (e.g. hover over I-beam) or window changes.
-                WaitForSingleObject(wakeEvent_, 60);
+                // or check periodically (45ms) for hover cursor shape changes or window changes.
+                WaitForSingleObject(wakeEvent_, 45);
             }
         }
 
@@ -585,8 +594,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     // Parse optional CLI flags:
     //   --cursor-guardian <parentPid> : ultra-light watchdog restoring cursors on parent exit/kill
-    //   --render-preview <path.png>   : offline GPU verification render
+    //   --render-preview <path.png>   : offline GPU velocity-morph verification render
+    //   --render-shapes <path.png>    : offline GPU 9-shape & cross-morph showcase render
     std::wstring previewPath;
+    std::wstring shapesPath;
     DWORD guardianParentPid = 0;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -594,6 +605,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         for (int i = 1; i + 1 < argc; ++i) {
             if (wcscmp(argv[i], L"--render-preview") == 0) {
                 previewPath = argv[i + 1];
+            } else if (wcscmp(argv[i], L"--render-shapes") == 0) {
+                shapesPath = argv[i + 1];
             } else if (wcscmp(argv[i], L"--cursor-guardian") == 0) {
                 guardianParentPid = static_cast<DWORD>(wcstoul(argv[i + 1], nullptr, 10));
             }
@@ -604,18 +617,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (guardianParentPid != 0) {
         HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, guardianParentPid);
         if (hParent) {
-            // Blocks in kernel at 0% CPU until parent exits OR is forcibly terminated
             WaitForSingleObject(hParent, INFINITE);
             CloseHandle(hParent);
         }
-        // Immediately restore native Windows cursors
         fc::CursorGuard::EmergencyRestoreSystemCursors();
         CoUninitialize();
         return 0;
     }
 
     AppController app;
-    int exitCode = app.Run(hInstance, previewPath);
+    int exitCode = app.Run(hInstance, previewPath, shapesPath);
 
     CoUninitialize();
     return exitCode;

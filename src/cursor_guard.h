@@ -1,14 +1,33 @@
 #pragma once
 
 #include <Windows.h>
+#include <array>
 #include <vector>
 
 namespace fc {
 
+enum class CursorShape : int {
+    Arrow      = 0, // OCR_NORMAL    / IDC_ARROW
+    Hand       = 1, // OCR_HAND      / IDC_HAND
+    IBeam      = 2, // OCR_IBEAM     / IDC_IBEAM
+    ResizeH    = 3, // OCR_SIZEWE    / IDC_SIZEWE
+    ResizeV    = 4, // OCR_SIZENS    / IDC_SIZENS
+    ResizeNWSE = 5, // OCR_SIZENWSE  / IDC_SIZENWSE
+    ResizeNESW = 6, // OCR_SIZENESW  / IDC_SIZENESW
+    Cross      = 7, // OCR_CROSS     / IDC_CROSS
+    MoveAll    = 8, // OCR_SIZEALL   / IDC_SIZEALL
+    Count      = 9
+};
+
 enum class CursorControlMode {
-    CustomArrowAndTrail, // Standard arrow hidden; render Skydive morphing arrow + trail
-    TrailOnly,           // Specialized cursor (I-beam, resize, hand, app custom) active; keep native cursor + subtle trail
-    Suspended            // Cursor hidden by app/game, fullscreen game, occluded by elevated window, or user paused
+    CustomCursorAndTrail, // Recognized standard cursor hidden; render unified SDF shape + morph + trail
+    TrailOnly,            // Custom app cursor (e.g. PS brush) or user chose not to hide system cursors
+    Suspended             // Hidden by app/game, fullscreen game, Win11 Shell/ControlCenter/elevated window, or paused
+};
+
+struct CursorGuardState {
+    CursorControlMode mode = CursorControlMode::Suspended;
+    CursorShape shape = CursorShape::Arrow;
 };
 
 class CursorGuard {
@@ -19,35 +38,41 @@ public:
     bool Initialize();
     void Shutdown();
 
-    // Emergency restore safe to call from crash/exit handlers
+    // Emergency restore safe to call from crash/exit/guardian handlers
     static void EmergencyRestoreSystemCursors();
 
-    // Update hiding state and determine what the overlay should render this frame.
-    // overlayWindows: list of our own overlay HWNDs to ignore during Z-order occlusion checks.
-    CursorControlMode Update(
+    // Update hiding state and detect exact active cursor shape.
+    CursorGuardState Update(
         bool userEnabled,
-        bool wantHideSystemArrow,
+        bool wantHideSystemCursors,
         bool pauseInFullscreen,
         POINT cursorPt,
         const std::vector<HWND>& overlayWindows);
 
-    bool IsSystemArrowHidden() const { return arrowHidden_; }
+    bool AreSystemCursorsHidden() const { return cursorsHidden_; }
 
 private:
-    bool CreateTransparentCursor();
-    void SetArrowHidden(bool hide);
-    bool IsFullscreenAppActive() const;
-    bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows) const;
+    static constexpr size_t kSlotCount = static_cast<size_t>(CursorShape::Count);
 
-    HCURSOR transparentCursor_ = nullptr;
-    HCURSOR savedNormalCursor_ = nullptr;
-    HCURSOR sharedArrowHandle_ = nullptr;
+    bool CreateTransparentCursorSlots();
+    void SetCursorsHidden(bool hide);
+    bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
+    bool IsFullscreenAppActive() const;
+    bool IsHighBandOrElevatedWindow(HWND rootHwnd) const;
+    bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows);
+
+    std::array<HCURSOR, kSlotCount> transparentCursors_{};
+    std::array<HCURSOR, kSlotCount> savedCursors_{};
+    std::array<HCURSOR, kSlotCount> sharedHandles_{};
 
     bool initialized_ = false;
-    bool arrowHidden_ = false;
+    bool selfElevated_ = false;
+    bool cursorsHidden_ = false;
     bool occludedState_ = false;
-    bool cachedRawOccluded_ = false;
-    ULONGLONG lastOcclusionPollMs_ = 0;
+    bool cachedZOrderOccluded_ = false;
+    HWND cachedHitRoot_ = nullptr;
+    bool cachedHitHighBand_ = false;
+    ULONGLONG lastZOrderPollMs_ = 0;
     ULONGLONG lastOcclusionChangeMs_ = 0;
     ULONGLONG lastFullscreenCheckMs_ = 0;
     bool cachedFullscreen_ = false;

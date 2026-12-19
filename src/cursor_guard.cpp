@@ -4,14 +4,30 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 
 namespace fc {
 
-#ifndef OCR_NORMAL
-#define OCR_NORMAL 32512
-#endif
-
 namespace {
+
+// Standard Win32 OEM cursor resource IDs for SetSystemCursor
+struct SlotSpec {
+    DWORD ocrId;
+    LPCWSTR idcId;
+    CursorShape shape;
+};
+
+static const SlotSpec kSlots[static_cast<size_t>(CursorShape::Count)] = {
+    { 32512, IDC_ARROW,    CursorShape::Arrow      }, // OCR_NORMAL
+    { 32649, IDC_HAND,     CursorShape::Hand       }, // OCR_HAND
+    { 32513, IDC_IBEAM,    CursorShape::IBeam      }, // OCR_IBEAM
+    { 32644, IDC_SIZEWE,   CursorShape::ResizeH    }, // OCR_SIZEWE
+    { 32645, IDC_SIZENS,   CursorShape::ResizeV    }, // OCR_SIZENS
+    { 32642, IDC_SIZENWSE, CursorShape::ResizeNWSE }, // OCR_SIZENWSE
+    { 32643, IDC_SIZENESW, CursorShape::ResizeNESW }, // OCR_SIZENESW
+    { 32515, IDC_CROSS,    CursorShape::Cross      }, // OCR_CROSS
+    { 32646, IDC_SIZEALL,  CursorShape::MoveAll    }  // OCR_SIZEALL
+};
 
 bool IsWindowCloaked(HWND hwnd) {
     DWORD cloaked = 0;
@@ -26,6 +42,66 @@ bool IsOwnOverlay(HWND hwnd, const std::vector<HWND>& overlays) {
     return false;
 }
 
+bool IsProcessElevated(HANDLE hProc) {
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(hProc, TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD retLen = 0;
+    bool elevated = false;
+    if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &retLen)) {
+        elevated = (elev.TokenIsElevated != 0);
+    }
+    CloseHandle(hToken);
+    return elevated;
+}
+
+bool EqualsIgnoreCase(const wchar_t* a, const wchar_t* b) {
+    return _wcsicmp(a, b) == 0;
+}
+
+bool IsHighBandClassName(const wchar_t* cls) {
+    static const wchar_t* kClasses[] = {
+        L"Shell_TrayWnd",
+        L"Shell_SecondaryTrayWnd",
+        L"ControlCenterWindow",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"NotifyIconOverflowWindow",
+        L"Windows.UI.Core.CoreWindow",
+        L"Xaml_WindowedPopupClass",
+        L"XamlExplorerHostIslandWindow",
+        L"Microsoft.UI.Content.PopupWindowSiteBridge",
+        L"TaskListThumbnailWnd",
+        L"MultitaskingViewFrame",
+        L"ForegroundStaging",
+        L"#32768"
+    };
+    for (const wchar_t* k : kClasses) {
+        if (EqualsIgnoreCase(cls, k)) return true;
+    }
+    return false;
+}
+
+bool IsHighBandProcessName(const wchar_t* exeName) {
+    static const wchar_t* kProcs[] = {
+        L"ShellHost.exe",
+        L"ShellExperienceHost.exe",
+        L"StartMenuExperienceHost.exe",
+        L"SearchHost.exe",
+        L"SearchApp.exe",
+        L"TextInputHost.exe",
+        L"ScreenClippingHost.exe",
+        L"LockApp.exe",
+        L"CredentialUIBroker.exe",
+        L"ConsentUI.exe"
+    };
+    for (const wchar_t* k : kProcs) {
+        if (EqualsIgnoreCase(exeName, k)) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 CursorGuard::CursorGuard() = default;
@@ -34,30 +110,42 @@ CursorGuard::~CursorGuard() {
     Shutdown();
 }
 
-bool CursorGuard::CreateTransparentCursor() {
-    // Standard 32x32 completely transparent cursor (AND = 0xFF, XOR = 0x00)
+bool CursorGuard::CreateTransparentCursorSlots() {
+    // Give each slot its own unique transparent 32x32 cursor object so Windows maintains
+    // a distinct shared HCURSOR handle per slot, enabling exact 1:1 shape identification!
     BYTE andMask[128];
     BYTE xorMask[128];
     std::memset(andMask, 0xFF, sizeof(andMask));
     std::memset(xorMask, 0x00, sizeof(xorMask));
-    transparentCursor_ = CreateCursor(
-        GetModuleHandleW(nullptr),
-        0, 0, 32, 32,
-        andMask, xorMask);
-    return transparentCursor_ != nullptr;
+
+    for (size_t i = 0; i < kSlotCount; ++i) {
+        transparentCursors_[i] = CreateCursor(
+            GetModuleHandleW(nullptr),
+            static_cast<int>(i), 0, // distinct dummy hotspot on invisible 32x32 avoids any OS dedup
+            32, 32,
+            andMask, xorMask);
+        if (!transparentCursors_[i]) return false;
+    }
+    return true;
 }
 
 bool CursorGuard::Initialize() {
     if (initialized_) return true;
 
-    // Reset to clean Windows cursor scheme first so we never capture a stale invisible cursor
+    // Start from clean Windows cursors so we capture genuine native originals
     EmergencyRestoreSystemCursors();
 
-    sharedArrowHandle_ = LoadCursorW(nullptr, IDC_ARROW);
-    if (sharedArrowHandle_) {
-        savedNormalCursor_ = static_cast<HCURSOR>(CopyIcon(sharedArrowHandle_));
+    selfElevated_ = IsProcessElevated(GetCurrentProcess());
+
+    for (size_t i = 0; i < kSlotCount; ++i) {
+        HCURSOR shared = LoadCursorW(nullptr, kSlots[i].idcId);
+        sharedHandles_[i] = shared;
+        if (shared) {
+            savedCursors_[i] = static_cast<HCURSOR>(CopyIcon(shared));
+        }
     }
-    if (!CreateTransparentCursor()) {
+
+    if (!CreateTransparentCursorSlots()) {
         return false;
     }
     initialized_ = true;
@@ -65,19 +153,19 @@ bool CursorGuard::Initialize() {
 }
 
 void CursorGuard::Shutdown() {
-    if (arrowHidden_) {
-        arrowHidden_ = false;
-    }
-    // Always restore full Windows cursor scheme on clean shutdown
+    cursorsHidden_ = false;
     EmergencyRestoreSystemCursors();
 
-    if (transparentCursor_) {
-        DestroyCursor(transparentCursor_);
-        transparentCursor_ = nullptr;
-    }
-    if (savedNormalCursor_) {
-        DestroyCursor(savedNormalCursor_);
-        savedNormalCursor_ = nullptr;
+    for (size_t i = 0; i < kSlotCount; ++i) {
+        if (transparentCursors_[i]) {
+            DestroyCursor(transparentCursors_[i]);
+            transparentCursors_[i] = nullptr;
+        }
+        if (savedCursors_[i]) {
+            DestroyCursor(savedCursors_[i]);
+            savedCursors_[i] = nullptr;
+        }
+        sharedHandles_[i] = nullptr;
     }
     initialized_ = false;
 }
@@ -86,37 +174,58 @@ void CursorGuard::EmergencyRestoreSystemCursors() {
     SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 }
 
-void CursorGuard::SetArrowHidden(bool hide) {
-    if (!initialized_ || arrowHidden_ == hide) return;
+void CursorGuard::SetCursorsHidden(bool hide) {
+    if (!initialized_ || cursorsHidden_ == hide) return;
 
     if (hide) {
-        HCURSOR copy = static_cast<HCURSOR>(CopyIcon(transparentCursor_));
-        if (copy) {
-            if (SetSystemCursor(copy, OCR_NORMAL)) {
-                arrowHidden_ = true;
-                sharedArrowHandle_ = LoadCursorW(nullptr, IDC_ARROW);
-            } else {
-                DestroyCursor(copy);
-            }
-        }
-    } else {
-        bool restoredFast = false;
-        if (savedNormalCursor_) {
-            HCURSOR copy = static_cast<HCURSOR>(CopyIcon(savedNormalCursor_));
+        for (size_t i = 0; i < kSlotCount; ++i) {
+            if (!transparentCursors_[i]) continue;
+            HCURSOR copy = static_cast<HCURSOR>(CopyIcon(transparentCursors_[i]));
             if (copy) {
-                if (SetSystemCursor(copy, OCR_NORMAL)) {
-                    restoredFast = true;
-                } else {
+                if (!SetSystemCursor(copy, kSlots[i].ocrId)) {
                     DestroyCursor(copy);
                 }
             }
+            sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
         }
-        if (!restoredFast) {
+        cursorsHidden_ = true;
+    } else {
+        bool allRestored = true;
+        for (size_t i = 0; i < kSlotCount; ++i) {
+            if (savedCursors_[i]) {
+                HCURSOR copy = static_cast<HCURSOR>(CopyIcon(savedCursors_[i]));
+                if (copy) {
+                    if (!SetSystemCursor(copy, kSlots[i].ocrId)) {
+                        DestroyCursor(copy);
+                        allRestored = false;
+                    }
+                } else {
+                    allRestored = false;
+                }
+            } else {
+                allRestored = false;
+            }
+            sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
+        }
+        if (!allRestored) {
             EmergencyRestoreSystemCursors();
+            for (size_t i = 0; i < kSlotCount; ++i) {
+                sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
+            }
         }
-        arrowHidden_ = false;
-        sharedArrowHandle_ = LoadCursorW(nullptr, IDC_ARROW);
+        cursorsHidden_ = false;
     }
+}
+
+bool CursorGuard::DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const {
+    if (!hCur) return false;
+    for (size_t i = 0; i < kSlotCount; ++i) {
+        if (hCur == sharedHandles_[i] || hCur == LoadCursorW(nullptr, kSlots[i].idcId)) {
+            outShape = kSlots[i].shape;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CursorGuard::IsFullscreenAppActive() const {
@@ -130,7 +239,6 @@ bool CursorGuard::IsFullscreenAppActive() const {
     HWND fg = GetForegroundWindow();
     if (!fg || !IsWindowVisible(fg)) return false;
 
-    // Ignore desktop shell windows
     wchar_t cls[64]{};
     GetClassNameW(fg, cls, 64);
     if (wcscmp(cls, L"Progman") == 0 ||
@@ -140,7 +248,6 @@ bool CursorGuard::IsFullscreenAppActive() const {
         return false;
     }
 
-    // Check if foreground window is borderless fullscreen covering entire monitor
     LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
     if ((style & WS_CAPTION) != 0) {
         return false;
@@ -153,21 +260,83 @@ bool CursorGuard::IsFullscreenAppActive() const {
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
-    bool coversMonitor =
-        wr.left <= mi.rcMonitor.left &&
-        wr.top <= mi.rcMonitor.top &&
-        wr.right >= mi.rcMonitor.right &&
-        wr.bottom >= mi.rcMonitor.bottom;
-    return coversMonitor;
+    return wr.left <= mi.rcMonitor.left &&
+           wr.top <= mi.rcMonitor.top &&
+           wr.right >= mi.rcMonitor.right &&
+           wr.bottom >= mi.rcMonitor.bottom;
+}
+
+bool CursorGuard::IsHighBandOrElevatedWindow(HWND rootHwnd) const {
+    if (!rootHwnd) return false;
+
+    wchar_t cls[128]{};
+    if (GetClassNameW(rootHwnd, cls, 128) > 0) {
+        if (IsHighBandClassName(cls)) {
+            return true;
+        }
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(rootHwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) {
+        return false;
+    }
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return (GetLastError() == ERROR_ACCESS_DENIED);
+    }
+
+    bool highBandOrElevated = false;
+
+    if (!selfElevated_ && IsProcessElevated(hProc)) {
+        highBandOrElevated = true;
+    }
+
+    if (!highBandOrElevated) {
+        wchar_t pathBuf[MAX_PATH]{};
+        DWORD pathLen = MAX_PATH;
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen) && pathLen > 0) {
+            const wchar_t* slash = wcsrchr(pathBuf, L'\\');
+            const wchar_t* exeName = slash ? (slash + 1) : pathBuf;
+            if (IsHighBandProcessName(exeName)) {
+                highBandOrElevated = true;
+            }
+        }
+    }
+
+    CloseHandle(hProc);
+    return highBandOrElevated;
 }
 
 bool CursorGuard::IsPointOccludedAboveOverlays(
     POINT pt,
-    const std::vector<HWND>& overlayWindows) const {
+    const std::vector<HWND>& overlayWindows) {
+
+    HWND hit = WindowFromPoint(pt);
+    if (hit) {
+        HWND hitRoot = GetAncestor(hit, GA_ROOT);
+        if (!hitRoot) hitRoot = hit;
+        if (!IsOwnOverlay(hitRoot, overlayWindows)) {
+            if (hitRoot != cachedHitRoot_) {
+                cachedHitRoot_ = hitRoot;
+                cachedHitHighBand_ = IsHighBandOrElevatedWindow(hitRoot);
+            }
+            if (cachedHitHighBand_) {
+                return true;
+            }
+        }
+    }
+
+    const ULONGLONG nowMs = GetTickCount64();
+    if (nowMs - lastZOrderPollMs_ < 40) {
+        return cachedZOrderOccluded_;
+    }
+    lastZOrderPollMs_ = nowMs;
+    cachedZOrderOccluded_ = false;
 
     if (overlayWindows.empty()) return false;
 
-    // Find which overlay covers pt
     HWND targetOverlay = nullptr;
     for (HWND o : overlayWindows) {
         RECT r{};
@@ -178,19 +347,16 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
     }
     if (!targetOverlay) return false;
 
-    // Walk top-level windows above our overlay (usually only a handful of topmost windows)
     int inspected = 0;
-    for (HWND w = GetTopWindow(nullptr); w != nullptr && inspected < 48; w = GetWindow(w, GW_HWNDNEXT), ++inspected) {
-        if (w == targetOverlay) {
-            // Reached our overlay with nothing opaque above it at cursor position
-            return false;
-        }
+    for (HWND w = GetWindow(targetOverlay, GW_HWNDPREV);
+         w != nullptr && inspected < 256;
+         w = GetWindow(w, GW_HWNDPREV), ++inspected) {
+
         if (IsOwnOverlay(w, overlayWindows)) continue;
         if (!IsWindowVisible(w) || IsIconic(w)) continue;
         if (IsWindowCloaked(w)) continue;
 
         LONG_PTR exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
-        // Ignore click-through transparent overlays
         if ((exStyle & WS_EX_TRANSPARENT) && (exStyle & WS_EX_LAYERED)) continue;
 
         RECT wr{};
@@ -198,23 +364,28 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
         if (wr.right - wr.left <= 2 || wr.bottom - wr.top <= 2) continue;
 
         if (PtInRect(&wr, pt)) {
-            // A real visible window (e.g. taskbar, Start menu, elevated admin app) sits above our overlay here
+            cachedZOrderOccluded_ = true;
             return true;
         }
     }
+
     return false;
 }
 
-CursorControlMode CursorGuard::Update(
+CursorGuardState CursorGuard::Update(
     bool userEnabled,
-    bool wantHideSystemArrow,
+    bool wantHideSystemCursors,
     bool pauseInFullscreen,
     POINT cursorPt,
     const std::vector<HWND>& overlayWindows) {
 
+    CursorGuardState result{};
+    result.mode = CursorControlMode::Suspended;
+    result.shape = CursorShape::Arrow;
+
     if (!userEnabled) {
-        SetArrowHidden(false);
-        return CursorControlMode::Suspended;
+        SetCursorsHidden(false);
+        return result;
     }
 
     const ULONGLONG nowMs = GetTickCount64();
@@ -224,57 +395,52 @@ CursorControlMode CursorGuard::Update(
             cachedFullscreen_ = IsFullscreenAppActive();
         }
         if (cachedFullscreen_) {
-            SetArrowHidden(false);
-            return CursorControlMode::Suspended;
+            SetCursorsHidden(false);
+            return result;
         }
     }
 
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0) {
-        // System/game intentionally hid cursor
-        SetArrowHidden(false);
-        return CursorControlMode::Suspended;
+        SetCursorsHidden(false);
+        return result;
     }
 
-    // Throttle Z-order occlusion traversal to ~16Hz (60ms) to avoid excessive DWM IPC at 160Hz+
-    if (nowMs - lastOcclusionPollMs_ >= 60) {
-        lastOcclusionPollMs_ = nowMs;
-        cachedRawOccluded_ = IsPointOccludedAboveOverlays(cursorPt, overlayWindows);
-    }
-    bool rawOccluded = cachedRawOccluded_;
+    bool rawOccluded = IsPointOccludedAboveOverlays(cursorPt, overlayWindows);
     if (rawOccluded != occludedState_) {
-        // Immediate reveal on occlusion so user never loses cursor; short 70ms hysteresis on re-hiding
-        if (rawOccluded || (nowMs - lastOcclusionChangeMs_ >= 70)) {
+        if (rawOccluded || (nowMs - lastOcclusionChangeMs_ >= 50)) {
             occludedState_ = rawOccluded;
             lastOcclusionChangeMs_ = nowMs;
         }
     }
 
     if (occludedState_) {
-        SetArrowHidden(false);
-        return CursorControlMode::Suspended;
+        SetCursorsHidden(false);
+        return result;
     }
 
-    // Check if the active system cursor is the standard arrow
-    bool isStandardArrow = (ci.hCursor == sharedArrowHandle_) ||
-                           (ci.hCursor == LoadCursorW(nullptr, IDC_ARROW));
-
-    if (wantHideSystemArrow && isStandardArrow) {
-        SetArrowHidden(true);
-        return CursorControlMode::CustomArrowAndTrail;
+    if (!wantHideSystemCursors) {
+        SetCursorsHidden(false);
+        result.mode = CursorControlMode::TrailOnly;
+        return result;
     }
 
-    if (!wantHideSystemArrow) {
-        SetArrowHidden(false);
-        return CursorControlMode::TrailOnly;
+    // Hide all 9 standard system slots so our unified SDF renderer draws every shape & smooth transition
+    SetCursorsHidden(true);
+
+    CursorShape detected = CursorShape::Arrow;
+    if (DetectShapeFromHandle(ci.hCursor, detected)) {
+        result.mode = CursorControlMode::CustomCursorAndTrail;
+        result.shape = detected;
+        return result;
     }
 
-    // Specialized cursor active (I-beam, resize, hand, app custom):
-    // We can keep OCR_NORMAL hidden (doesn't affect I-beam/resize) and render subtle trail only.
-    // Wait: keeping OCR_NORMAL hidden avoids flicker when moving rapidly across text fields!
-    SetArrowHidden(true);
-    return CursorControlMode::TrailOnly;
+    // Unrecognized custom application cursor (e.g., Photoshop brush, wait spinner):
+    // OS still shows the genuine custom cursor; we render trail only when fast-moving.
+    result.mode = CursorControlMode::TrailOnly;
+    result.shape = CursorShape::Arrow;
+    return result;
 }
 
 } // namespace fc

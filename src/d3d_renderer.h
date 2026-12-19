@@ -60,8 +60,9 @@ public:
     // Ensure overlays remain topmost when appropriate
     void RefreshTopmost();
 
-    // Offline GPU verification: renders a multi-stage showcase PNG using the exact same HLSL shader
+    // Offline GPU verification: renders multi-stage velocity morph & multi-shape showcase PNGs
     bool RenderVerificationSheet(const std::wstring& outPngPath, const AppConfig& cfg);
+    bool RenderShapesShowcase(const std::wstring& outPngPath, const AppConfig& cfg);
 
 private:
     struct alignas(16) FrameCBData {
@@ -71,6 +72,7 @@ private:
         float geomParams[4];
         float clickState[4];
         float styleParams[4];
+        float shapeState[4];
 
         float arrowFillColor[4];
         float arrowRimColor[4];

@@ -8,6 +8,7 @@ namespace fc {
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
+constexpr float kShapeTransitionSec = 0.145f; // Crisp yet silky cross-shape morph duration
 }
 
 MotionEngine::MotionEngine() = default;
@@ -28,7 +29,7 @@ float MotionEngine::LerpAngle(float a, float b, float t) {
     return a + WrapAngleDelta(b, a) * std::clamp(t, 0.0f, 1.0f);
 }
 
-void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale) {
+void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale, CursorShape shape) {
     (void)dpiScale;
     speedWindow_.clear();
     pathPoints_.clear();
@@ -41,6 +42,9 @@ void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale) {
     trailVis_ = 0.0f;
     renderAngle_ = kRestAngleRad;
     moveAngle_ = kRestAngleRad;
+    prevShape_ = shape;
+    currShape_ = shape;
+    shapeBlendRaw_ = 1.0f;
     clickScale_ = 1.0f;
     clickScaleVel_ = 0.0f;
     pathPoints_.push_back({ x, y, nowSec });
@@ -65,7 +69,6 @@ void MotionEngine::PushSample(float x, float y, double nowSec) {
 
         speedWindow_.push_back({ x, y, nowSec });
 
-        // Keep path points dense enough for smooth curves without micro-jitter kinks
         if (pathPoints_.empty()) {
             pathPoints_.push_back({ x, y, nowSec });
         } else {
@@ -76,7 +79,6 @@ void MotionEngine::PushSample(float x, float y, double nowSec) {
             if (pdist >= 2.0f) {
                 pathPoints_.push_back({ x, y, nowSec });
             } else {
-                // Update tip timestamp & position smoothly for tiny moves
                 pathPoints_.back().x = x;
                 pathPoints_.back().y = y;
                 pathPoints_.back().t = nowSec;
@@ -84,7 +86,6 @@ void MotionEngine::PushSample(float x, float y, double nowSec) {
         }
     }
 
-    // Hard cap queue sizes for bounded O(1) memory
     while (speedWindow_.size() > 96) speedWindow_.pop_front();
     while (pathPoints_.size() > 160) pathPoints_.pop_front();
 }
@@ -113,15 +114,12 @@ void MotionEngine::BuildSmoothTrail(
     const double durationSec = static_cast<double>(cfg.trailDurationMs) * 0.001;
     const float headRadius = (cfg.trailWidth * 0.5f) * dpiScale;
 
-    // Collect active points (ordered newest -> oldest so index 0 is exact head)
     struct ActivePt {
         float x, y;
-        float u; // 1.0 at head, 0.0 at tail expiry
+        float u;
     };
     std::vector<ActivePt> pts;
     pts.reserve(pathPoints_.size() + 1);
-
-    // Exact current head is always node 0 with u = 1.0
     pts.push_back({ headX_, headY_, 1.0f });
 
     for (auto it = pathPoints_.rbegin(); it != pathPoints_.rend(); ++it) {
@@ -138,7 +136,6 @@ void MotionEngine::BuildSmoothTrail(
         return;
     }
 
-    // Check total pixel length; skip microscopic trails
     float totalLen = 0.0f;
     for (size_t i = 1; i < pts.size(); ++i) {
         totalLen += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
@@ -147,8 +144,6 @@ void MotionEngine::BuildSmoothTrail(
         return;
     }
 
-    // Evaluate Catmull-Rom spline with adaptive subdivision into <= kMaxShaderTrailPoints nodes
-    // First create dense smooth polyline
     std::vector<ActivePt> dense;
     dense.reserve(256);
     dense.push_back(pts.front());
@@ -168,7 +163,6 @@ void MotionEngine::BuildSmoothTrail(
             float t2 = t * t;
             float t3 = t2 * t;
 
-            // Uniform Catmull-Rom basis (tension 0.5)
             float x = 0.5f * ((2.0f * p1.x) +
                               (-p0.x + p2.x) * t +
                               (2.0f * p0.x - 5.0f * p1.x + 4.0f * p2.x - p3.x) * t2 +
@@ -182,7 +176,6 @@ void MotionEngine::BuildSmoothTrail(
         }
     }
 
-    // Resample dense polyline uniformly by arc length into <= kMaxShaderTrailPoints nodes
     std::vector<float> cumLen(dense.size(), 0.0f);
     for (size_t i = 1; i < dense.size(); ++i) {
         cumLen[i] = cumLen[i - 1] + std::hypot(dense[i].x - dense[i - 1].x, dense[i].y - dense[i - 1].y);
@@ -190,7 +183,6 @@ void MotionEngine::BuildSmoothTrail(
     const float splineLen = cumLen.back();
     if (splineLen < 2.5f * dpiScale) return;
 
-    // Choose sample count proportional to length (more points for long fast sweeps, fewer for short)
     size_t targetCount = std::clamp<size_t>(
         static_cast<size_t>(std::ceil(splineLen / (7.5f * dpiScale))) + 2,
         6,
@@ -215,15 +207,11 @@ void MotionEngine::BuildSmoothTrail(
         float py = a.y + (b.y - a.y) * localT;
         float timeU = a.u + (b.u - a.u) * localT;
 
-        // Combine spatial position along trail (1 at head -> 0 at tip) and time decay
-        // so the tail ALWAYS tapers to a graceful needle point just like the reference video!
         float spatialU = 1.0f - frac;
         float combinedU = std::min(timeU, spatialU);
-        // Smooth head-to-tail taper: plump rounded head, graceful narrowing to a sharp tip
         float radius = headRadius * std::pow(combinedU, 1.18f);
         float alpha = trailVisibility * std::pow(combinedU, 1.25f);
 
-        // Keep head radius consistent when merging from arrow
         if (k == 0) {
             radius = headRadius;
             alpha = trailVisibility;
@@ -232,7 +220,13 @@ void MotionEngine::BuildSmoothTrail(
     }
 }
 
-MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig& cfg, bool showArrow) {
+MotionSnapshot MotionEngine::Step(
+    double nowSec,
+    float dpiScale,
+    const AppConfig& cfg,
+    bool showCursorShape,
+    CursorShape targetShape) {
+
     MotionSnapshot snap{};
     snap.dpiScale = dpiScale;
 
@@ -244,7 +238,7 @@ MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig
     lastStepSec_ = nowSec;
 
     // 1. Prune expired points from speed window & path
-    const double speedWindowSec = 0.036; // 36ms sliding window eliminates mouse polling/refresh beat jitter
+    const double speedWindowSec = 0.036;
     while (speedWindow_.size() > 2 && (nowSec - speedWindow_.front().t) > speedWindowSec) {
         speedWindow_.pop_front();
     }
@@ -275,19 +269,17 @@ MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig
     }
 
     float instSpeedDip = (arcLenPx / std::max(dpiScale, 0.5f)) / windowSpan;
-    // Rapid clean decay once pointer stops moving so arrow restores promptly
     if (idleSec > 0.012) {
         float decay = std::exp(-static_cast<float>(idleSec - 0.012) / 0.018f);
         instSpeedDip *= decay;
     }
 
-    // Asymmetric velocity filter (snappy acceleration, smooth deceleration)
     float speedTau = (instSpeedDip > smoothSpeedDip_) ? 0.018f : 0.038f;
     float speedAlpha = 1.0f - std::exp(-dt / speedTau);
     smoothSpeedDip_ += (instSpeedDip - smoothSpeedDip_) * speedAlpha;
     if (smoothSpeedDip_ < 1.0f) smoothSpeedDip_ = 0.0f;
 
-    // 3. Update movement direction vector smoothly when actually traveling
+    // 3. Update movement direction vector smoothly when traveling
     float netDist = std::hypot(netDx, netDy);
     if (netDist > 3.5f * dpiScale && smoothSpeedDip_ > cfg.morphStartSpeed * 0.45f) {
         float dirX = netDx / netDist;
@@ -303,7 +295,7 @@ MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig
         }
     }
 
-    // 4. Velocity-driven morph state: 0 = crisp arrow, 1 = melted into sleek trail
+    // 4. Velocity-driven morph state: 0 = crisp shape, 1 = melted into sleek comet trail
     float targetMorph = SmoothStep(cfg.morphStartSpeed, cfg.morphFullSpeed, smoothSpeedDip_);
     float morphTau = (targetMorph > morph_)
         ? (cfg.morphInMs * 0.001f)
@@ -313,25 +305,62 @@ MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig
     if (morph_ < 0.0015f && targetMorph == 0.0f) morph_ = 0.0f;
     if (morph_ > 0.9985f && targetMorph == 1.0f) morph_ = 1.0f;
 
-    // Trail visibility rises smoothly just as the arrow begins accelerating into motion,
-    // and stays visible while residual tail finishes retracting
-    float trailTarget = std::max(
-        SmoothStep(cfg.morphStartSpeed * 0.55f, cfg.morphStartSpeed * 1.45f, smoothSpeedDip_),
-        SmoothStep(0.06f, 0.35f, morph_));
-    float trailTau = (trailTarget > trailVis_) ? 0.024f : 0.075f;
-    trailVis_ += (trailTarget - trailVis_) * (1.0f - std::exp(-dt / trailTau));
-    if (trailVis_ < 0.002f && trailTarget == 0.0f) trailVis_ = 0.0f;
+    // Strictly suppress any trail before the cursor actually begins morphing
+    float trailTarget = SmoothStep(0.06f, 0.42f, morph_);
+    float trailTau = (trailTarget > trailVis_) ? 0.022f : std::min(0.055f, cfg.morphOutMs * 0.00055f);
+    trailVis_ += (trailTarget - trailVis_) * (1.0f - std::exp(-dt / std::max(trailTau, 0.008f)));
+    if (morph_ <= 0.02f && targetMorph == 0.0f) {
+        trailVis_ *= std::exp(-dt / 0.015f);
+    }
+    if (trailVis_ < 0.003f && trailTarget == 0.0f) {
+        trailVis_ = 0.0f;
+        if (pathPoints_.size() > 1) {
+            ControlPoint latest = pathPoints_.back();
+            pathPoints_.clear();
+            pathPoints_.push_back(latest);
+        }
+    }
 
-    // 5. Smoothly align arrow orientation toward velocity direction early during morph
-    //    so the dart aims aerodynamically along the trail as it melts, then glides back
-    //    to canonical upper-left (-116 deg) when settling to rest
+    // 5. Cross-shape smooth SDF morph state machine (Arrow <-> Hand <-> IBeam <-> Resize <-> Cross <-> Move)
+    if (targetShape != currShape_) {
+        if (morph_ >= 0.78f) {
+            // While melted in full flight, silently adopt the landing shape so it blooms cleanly on stop!
+            prevShape_ = targetShape;
+            currShape_ = targetShape;
+            shapeBlendRaw_ = 1.0f;
+        } else if (targetShape == prevShape_ && shapeBlendRaw_ < 0.99f) {
+            // Reversing mid-transition: seamlessly rewind from exact current blend ratio (zero pop!)
+            std::swap(prevShape_, currShape_);
+            shapeBlendRaw_ = 1.0f - shapeBlendRaw_;
+        } else {
+            prevShape_ = currShape_;
+            currShape_ = targetShape;
+            shapeBlendRaw_ = 0.0f;
+        }
+    }
+
+    if (shapeBlendRaw_ < 1.0f) {
+        shapeBlendRaw_ = std::min(1.0f, shapeBlendRaw_ + dt / kShapeTransitionSec);
+        if (shapeBlendRaw_ >= 0.999f) {
+            shapeBlendRaw_ = 1.0f;
+            prevShape_ = currShape_;
+        }
+    }
+
+    // Smooth cubic ease-out for agile, velvety cross-shape transformation
+    float invT = 1.0f - shapeBlendRaw_;
+    float shapeEased = 1.0f - invT * invT * invT;
+    // Delicate 5.5% organic breath pulse during cross-shape transition
+    float shapeBreathScale = 1.0f + 0.055f * std::sin(shapeEased * kPi) * (1.0f - morph_);
+
+    // 6. Smoothly align arrow orientation toward velocity direction early during morph
     float orientBlend = SmoothStep(0.02f, 0.36f, morph_);
     float desiredAngle = LerpAngle(kRestAngleRad, moveAngle_, orientBlend);
     float angleTau = (morph_ > 0.05f) ? 0.018f : 0.042f;
     float angleAlpha = 1.0f - std::exp(-dt / angleTau);
     renderAngle_ = LerpAngle(renderAngle_, desiredAngle, angleAlpha);
 
-    // 6. Tactile click spring (critically damped micro-press)
+    // 7. Tactile click spring
     float targetClickScale = (cfg.clickPulse && buttonDown_) ? 0.87f : 1.0f;
     const float kSpring = 420.0f;
     const float kDamp = 32.0f;
@@ -351,11 +380,11 @@ MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig
         }
     }
 
-    // 7. Build smooth ribbon trail
+    // 8. Build smooth ribbon trail
     BuildSmoothTrail(nowSec, dpiScale, cfg, trailVis_, snap.trail);
 
-    // 8. Compute tight physical bounding box covering arrow + trail + shadow/glow padding
-    const float pad = (cfg.arrowSize * 1.65f + cfg.trailWidth + 24.0f) * dpiScale;
+    // 9. Compute tight physical bounding box covering any shape (including Hand/Resize/IBeam) + trail + glow
+    const float pad = (cfg.arrowSize * 1.95f + cfg.trailWidth + 26.0f) * dpiScale;
     float minX = headX_ - pad;
     float minY = headY_ - pad;
     float maxX = headX_ + pad;
@@ -382,24 +411,28 @@ MotionSnapshot MotionEngine::Step(double nowSec, float dpiScale, const AppConfig
     snap.morph = morph_;
     snap.arrowAngle = renderAngle_;
     snap.speedDip = smoothSpeedDip_;
-    snap.clickScale = clickScale_;
+    snap.clickScale = clickScale_ * shapeBreathScale;
     snap.clickPulse = clickPulse;
     snap.clickX = clickPulseX_;
     snap.clickY = clickPulseY_;
+    snap.prevShape = static_cast<int>(prevShape_);
+    snap.currShape = static_cast<int>(currShape_);
+    snap.shapeBlend = shapeEased;
     snap.minX = minX;
     snap.minY = minY;
     snap.maxX = maxX;
     snap.maxY = maxY;
 
-    // Determine if completely settled (zero-CPU idle state)
     bool angleSettled = std::abs(WrapAngleDelta(kRestAngleRad, renderAngle_)) < 0.004f;
+    bool shapeSettled = (shapeBlendRaw_ >= 1.0f);
     bool trailEmpty = snap.trail.empty();
     bool clickDone = (clickPulse == 0.0f && clickScale_ == 1.0f && !buttonDown_);
     snap.isIdle = (idleSec > 0.08) &&
                   (morph_ == 0.0f) &&
                   (trailVis_ == 0.0f) &&
                   trailEmpty &&
-                  (!showArrow || angleSettled) &&
+                  shapeSettled &&
+                  (!showCursorShape || angleSettled) &&
                   clickDone;
 
     return snap;
