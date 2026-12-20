@@ -14,17 +14,26 @@
 
 namespace fc {
 
-struct MonitorOverlay {
+// Overlay window descriptor created & owned strictly by the main UI message-pump thread
+struct MonitorWindowDesc {
     HMONITOR hMonitor = nullptr;
     RECT bounds{};           // Physical virtual screen coordinates
     float dpiScale = 1.0f;
+    float refreshHz = 60.0f; // Native display refresh rate (e.g. 160Hz, 240Hz, 60Hz)
+    HWND hwnd = nullptr;     // Owned by main UI thread (never created/destroyed on render thread)
+};
+
+struct MonitorOverlay {
+    HMONITOR hMonitor = nullptr;
+    RECT bounds{};
+    float dpiScale = 1.0f;
+    float refreshHz = 60.0f;
     HWND hwnd = nullptr;
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcompTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcompVisual;
-    Microsoft::WRL::ComPtr<IDXGIOutput> dxgiOutput;
 
     bool hasDrawnContent = false;
 };
@@ -34,31 +43,37 @@ public:
     D3DRenderer();
     ~D3DRenderer();
 
-    bool Initialize(HINSTANCE hInstance);
+    // --- Main-thread HWND lifecycle helpers (keeps overlay windows 100% responsive!) ---
+    static bool RegisterOverlayClass(HINSTANCE hInstance);
+    static std::vector<MonitorWindowDesc> CreateOverlayWindows(HINSTANCE hInstance);
+    static void RefreshOverlayTopmost(const std::vector<MonitorWindowDesc>& windows);
+    static void DestroyOverlayWindows(std::vector<MonitorWindowDesc>& windows);
+
+    // --- Render-thread D3D11 + DirectComposition GPU lifecycle (owns ZERO HWNDs) ---
+    bool InitializeDeviceOnly();
     void Shutdown();
 
-    // Recreate per-monitor overlays when displays change or device is lost
-    bool RebuildMonitors();
-    bool HandleDeviceLostIfNeeded();
+    // Bind/unbind per-monitor swap chains & DirectComposition targets to main-thread HWNDs
+    bool AttachMonitors(const std::vector<MonitorWindowDesc>& windows);
+    void DetachMonitors();
 
-    // Render one frame across all monitors that overlap the active motion bounds
+    // Recover automatically if GPU device was removed/reset (e.g. driver TDR / display change)
+    bool HandleDeviceLostIfNeeded(const std::vector<MonitorWindowDesc>& windows);
+    bool NeedsDeviceReset() const { return deviceLost_; }
+
+    // Render one frame across all monitors that overlap the active motion bounds (non-blocking Present)
     void RenderFrame(
         const MotionSnapshot& snap,
         const AppConfig& cfg,
         bool showArrow,
         bool visible);
 
-    // Synchronize to the refresh rate of the monitor currently containing (x, y)
-    void WaitForVBlankAt(POINT pt);
-
-    // Get DPI scale of monitor containing point
+    // Query DPI scale and native refresh rate of the monitor containing point
     float GetDpiScaleAt(POINT pt) const;
+    float GetRefreshHzAt(POINT pt) const;
 
-    // Retrieve all overlay HWNDs (for Z-order occlusion checks)
+    // Retrieve attached overlay HWNDs (for Z-order occlusion checks)
     std::vector<HWND> GetOverlayWindows() const;
-
-    // Ensure overlays remain topmost when appropriate
-    void RefreshTopmost();
 
     // Offline GPU verification: renders multi-stage velocity morph & multi-shape showcase PNGs
     bool RenderVerificationSheet(const std::wstring& outPngPath, const AppConfig& cfg);
@@ -84,8 +99,7 @@ private:
     };
 
     bool CreateDeviceAndPipeline();
-    void DestroyMonitors();
-    bool CreateMonitorOverlay(HMONITOR hMon, const RECT& rect);
+    bool AttachMonitor(const MonitorWindowDesc& desc);
     void FillConstantBuffer(
         FrameCBData& cb,
         float originX,
@@ -98,14 +112,13 @@ private:
 
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-    HINSTANCE hInstance_ = nullptr;
-    ATOM overlayClassAtom_ = 0;
-
     Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcompDevice_;
 
+    Microsoft::WRL::ComPtr<ID3DBlob> vsBlob_;
+    Microsoft::WRL::ComPtr<ID3DBlob> psBlob_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> frameCB_;
@@ -113,6 +126,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rastState_;
 
     std::vector<MonitorOverlay> monitors_;
+    bool deviceLost_ = false;
 };
 
 } // namespace fc

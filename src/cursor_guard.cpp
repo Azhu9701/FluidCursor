@@ -247,17 +247,22 @@ void CursorGuard::SetCursorsHidden(bool hide) {
     if (!initialized_ || cursorsHidden_ == hide) return;
 
     if (hide) {
+        bool anySucceeded = false;
         for (size_t i = 0; i < kSlotCount; ++i) {
             if (!transparentCursors_[i]) continue;
             HCURSOR copy = static_cast<HCURSOR>(CopyIcon(transparentCursors_[i]));
             if (copy) {
-                if (!SetSystemCursor(copy, kSlots[i].ocrId)) {
+                if (SetSystemCursor(copy, kSlots[i].ocrId)) {
+                    anySucceeded = true;
+                } else {
                     DestroyCursor(copy);
                 }
             }
             sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
         }
-        cursorsHidden_ = true;
+        if (anySucceeded) {
+            cursorsHidden_ = true;
+        }
     } else {
         bool allRestored = true;
         for (size_t i = 0; i < kSlotCount; ++i) {
@@ -277,7 +282,12 @@ void CursorGuard::SetCursorsHidden(bool hide) {
             sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
         }
         if (!allRestored) {
-            EmergencyRestoreSystemCursors();
+            // Rate-limit SPI_SETCURSORS fallback so transient desktop-switch errors never spam win32k
+            ULONGLONG nowMs = GetTickCount64();
+            if (nowMs - lastEmergencyRestoreMs_ >= 1000) {
+                lastEmergencyRestoreMs_ = nowMs;
+                EmergencyRestoreSystemCursors();
+            }
             for (size_t i = 0; i < kSlotCount; ++i) {
                 sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
             }
@@ -297,16 +307,17 @@ bool CursorGuard::DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) con
     return false;
 }
 
-bool CursorGuard::IsFullscreenAppActive() const {
-    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
-        if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) {
-            return true;
-        }
-    }
+bool CursorGuard::IsBusyWaitCursor(HCURSOR hCur) const {
+    if (!hCur) return false;
+    return hCur == LoadCursorW(nullptr, IDC_WAIT) ||
+           hCur == LoadCursorW(nullptr, IDC_APPSTARTING);
+}
 
+bool CursorGuard::IsFullscreenAppActive() const {
+    // Pure local Win32 check (zero Explorer/Shell RPC like SHQueryUserNotificationState,
+    // which can block when installers refresh Shell icons or Explorer is busy).
     HWND fg = GetForegroundWindow();
-    if (!fg || !IsWindowVisible(fg)) return false;
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
 
     wchar_t cls[64]{};
     GetClassNameW(fg, cls, 64);
@@ -329,10 +340,13 @@ bool CursorGuard::IsFullscreenAppActive() const {
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
-    return wr.left <= mi.rcMonitor.left &&
-           wr.top <= mi.rcMonitor.top &&
-           wr.right >= mi.rcMonitor.right &&
-           wr.bottom >= mi.rcMonitor.bottom;
+    if (wr.left <= mi.rcMonitor.left &&
+        wr.top <= mi.rcMonitor.top &&
+        wr.right >= mi.rcMonitor.right &&
+        wr.bottom >= mi.rcMonitor.bottom) {
+        return !IsWindowCloaked(fg);
+    }
+    return false;
 }
 
 bool CursorGuard::IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const {
@@ -397,6 +411,10 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
         HWND hitRoot = GetAncestor(hit, GA_ROOT);
         if (!hitRoot) hitRoot = hit;
         if (!IsOwnOverlay(hitRoot, overlayWindows)) {
+            // If the target app/installer window is currently hung, yield cleanly to native cursor
+            if (IsHungAppWindow(hitRoot)) {
+                return true;
+            }
             if (hit != cachedHit_ || hitRoot != cachedHitRoot_) {
                 cachedHit_ = hit;
                 cachedHitRoot_ = hitRoot;
@@ -434,19 +452,20 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
 
         if (IsOwnOverlay(w, overlayWindows)) continue;
         if (!IsWindowVisible(w) || IsIconic(w)) continue;
-        if (IsWindowCloaked(w)) continue;
 
         LONG_PTR exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TRANSPARENT) && (exStyle & WS_EX_LAYERED)) continue;
 
+        // Check cached Win32 rect BEFORE calling DwmGetWindowAttribute to avoid 256 DWM IPC calls!
         RECT wr{};
         if (!GetWindowRect(w, &wr)) continue;
         if (wr.right - wr.left <= 2 || wr.bottom - wr.top <= 2) continue;
+        if (!PtInRect(&wr, pt)) continue;
 
-        if (PtInRect(&wr, pt)) {
-            cachedZOrderOccluded_ = true;
-            return true;
-        }
+        if (IsWindowCloaked(w)) continue;
+
+        cachedZOrderOccluded_ = true;
+        return true;
     }
 
     return false;
@@ -456,6 +475,7 @@ CursorGuardState CursorGuard::Update(
     bool userEnabled,
     bool wantHideSystemCursors,
     bool pauseInFullscreen,
+    bool desktopAccessible,
     POINT cursorPt,
     const std::vector<HWND>& overlayWindows) {
 
@@ -463,7 +483,13 @@ CursorGuardState CursorGuard::Update(
     result.mode = CursorControlMode::Suspended;
     result.shape = CursorShape::Arrow;
 
-    if (!userEnabled) {
+    // During UAC Secure Desktop or Lock Screen, our desktop is not active:
+    // immediately suspend rendering without hammering SetSystemCursor / SPI_SETCURSORS.
+    if (!desktopAccessible) {
+        return result;
+    }
+
+    if (!userEnabled || overlayWindows.empty()) {
         SetCursorsHidden(false);
         return result;
     }
@@ -482,7 +508,14 @@ CursorGuardState CursorGuard::Update(
 
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0) {
+    if (!GetCursorInfo(&ci)) {
+        // ERROR_ACCESS_DENIED occurs on UAC Secure Desktop / session switch; don't thrash cursors.
+        if (GetLastError() != ERROR_ACCESS_DENIED) {
+            SetCursorsHidden(false);
+        }
+        return result;
+    }
+    if ((ci.flags & CURSOR_SHOWING) == 0) {
         SetCursorsHidden(false);
         return result;
     }
@@ -497,6 +530,12 @@ CursorGuardState CursorGuard::Update(
 
     if (occludedState_) {
         SetCursorsHidden(false);
+        return result;
+    }
+
+    // Native busy / wait spinning cursor (IDC_WAIT / IDC_APPSTARTING, e.g. while launching installers):
+    // pause our overlay cleanly so the native spinner displays uninterrupted without thrashing cursor slots.
+    if (IsBusyWaitCursor(ci.hCursor)) {
         return result;
     }
 
@@ -516,7 +555,7 @@ CursorGuardState CursorGuard::Update(
         return result;
     }
 
-    // Unrecognized custom application cursor (e.g., Photoshop brush, wait spinner):
+    // Unrecognized custom application cursor (e.g., Photoshop brush):
     // OS still shows the genuine custom cursor; we render trail only when fast-moving.
     result.mode = CursorControlMode::TrailOnly;
     result.shape = CursorShape::Arrow;

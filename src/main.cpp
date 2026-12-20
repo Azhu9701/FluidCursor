@@ -9,15 +9,24 @@
 #include <objbase.h>
 #include <timeapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace {
 
 using namespace fc;
+
+constexpr UINT WM_APP_UPDATE_TRAY      = WM_APP + 20;
+constexpr UINT WM_APP_REFRESH_TOPMOST  = WM_APP + 21;
+constexpr UINT WM_APP_DESTROY_RETIRED  = WM_APP + 22;
 
 struct PendingSample {
     float x;
@@ -60,10 +69,10 @@ public:
         configMgr_ = std::make_unique<ConfigManager>(cfgPath);
         configMgr_->Load();
 
-        // Offline GPU visual verification modes
+        // Offline GPU visual verification modes (no desktop overlay windows needed)
         if (!previewOutPath.empty() || !shapesOutPath.empty()) {
             D3DRenderer renderer;
-            if (!renderer.Initialize(hInstance)) return 2;
+            if (!renderer.InitializeDeviceOnly()) return 2;
             bool ok = true;
             if (!previewOutPath.empty()) {
                 ok = ok && renderer.RenderVerificationSheet(previewOutPath, configMgr_->Get());
@@ -87,16 +96,32 @@ public:
         SpawnCursorGuardian();
 
         wakeEvent_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-        // Register hidden message window for Raw Input, Tray Icon, Hotkey & Display changes
+        // Register hidden message window AND all overlay windows strictly on the main UI thread.
+        // Because the main thread NEVER performs blocking D3D/DWM/VBlank/RPC/file calls,
+        // Windows can never flag FluidCursorOverlay as "Not Responding" or ghost the screen!
         if (!CreateHostWindow()) {
+            CloseHandle(stopEvent_);
             CloseHandle(wakeEvent_);
             CloseHandle(mutex);
             return 1;
         }
 
-        if (!tray_.Initialize(hostHwnd_)) {
+        if (!D3DRenderer::RegisterOverlayClass(hInstance_)) {
             DestroyWindow(hostHwnd_);
+            CloseHandle(stopEvent_);
+            CloseHandle(wakeEvent_);
+            CloseHandle(mutex);
+            return 1;
+        }
+
+        RebuildOverlayWindowsOnMainThread();
+
+        if (!tray_.Initialize(hostHwnd_)) {
+            D3DRenderer::DestroyOverlayWindows(activeOverlays_);
+            DestroyWindow(hostHwnd_);
+            CloseHandle(stopEvent_);
             CloseHandle(wakeEvent_);
             CloseHandle(mutex);
             return 1;
@@ -105,19 +130,21 @@ public:
         RegisterRawMouseInput();
         RegisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
 
-        // Start dedicated D3D11 + DirectComposition render thread (decoupled from UI/menu pump)
+        // Start dedicated D3D11 + DirectComposition render thread (owns ZERO HWNDs)
         running_.store(true, std::memory_order_release);
         renderThread_ = std::thread(&AppController::RenderThreadMain, this);
 
-        // Standard Win32 UI message loop
+        // Pure non-blocking Win32 UI message loop
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        // Graceful shutdown
+        // Graceful shutdown: stop render thread FIRST so all DirectComposition targets detach
+        // cleanly before main thread destroys overlay HWNDs.
         running_.store(false, std::memory_order_release);
+        SetEvent(stopEvent_);
         SetEvent(wakeEvent_);
         if (renderThread_.joinable()) {
             renderThread_.join();
@@ -125,7 +152,10 @@ public:
 
         UnregisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID);
         tray_.Shutdown();
+        DestroyRetiredOverlaysOnMainThread();
+        D3DRenderer::DestroyOverlayWindows(activeOverlays_);
         DestroyWindow(hostHwnd_);
+        CloseHandle(stopEvent_);
         CloseHandle(wakeEvent_);
         CloseHandle(mutex);
 
@@ -179,6 +209,37 @@ private:
         return hostHwnd_ != nullptr;
     }
 
+    void RebuildOverlayWindowsOnMainThread() {
+        auto fresh = D3DRenderer::CreateOverlayWindows(hInstance_);
+        {
+            std::lock_guard<std::mutex> lk(overlayMutex_);
+            // Keep old HWNDs alive until renderThread_ finishes detaching DComp targets
+            // and signals WM_APP_DESTROY_RETIRED back to mainThread.
+            for (const auto& old : activeOverlays_) {
+                pendingRetireOverlays_.push_back(old);
+            }
+            activeOverlays_ = fresh;
+            sharedOverlayDescs_ = fresh;
+            ++overlayGen_;
+        }
+        SetEvent(wakeEvent_);
+    }
+
+    void DestroyRetiredOverlaysOnMainThread() {
+        std::vector<MonitorWindowDesc> toDestroy;
+        {
+            std::lock_guard<std::mutex> lk(overlayMutex_);
+            toDestroy.swap(readyToDestroyOverlays_);
+            if (!running_.load(std::memory_order_acquire)) {
+                for (const auto& rem : pendingRetireOverlays_) {
+                    toDestroy.push_back(rem);
+                }
+                pendingRetireOverlays_.clear();
+            }
+        }
+        D3DRenderer::DestroyOverlayWindows(toDestroy);
+    }
+
     void RegisterRawMouseInput() {
         RAWINPUTDEVICE rid{};
         rid.usUsagePage = 0x01; // Generic desktop controls
@@ -186,20 +247,6 @@ private:
         rid.dwFlags = RIDEV_INPUTSINK;
         rid.hwndTarget = hostHwnd_;
         RegisterRawInputDevices(&rid, 1, sizeof(rid));
-    }
-
-    void PushMousePositionFromOS() {
-        POINT pt{};
-        if (!GetCursorPos(&pt)) return;
-        double now = NowSec();
-        {
-            std::lock_guard<std::mutex> lk(inputMutex_);
-            pendingSamples_.push_back({ static_cast<float>(pt.x), static_cast<float>(pt.y), now });
-            if (pendingSamples_.size() > 256) {
-                pendingSamples_.erase(pendingSamples_.begin(), pendingSamples_.begin() + 128);
-            }
-        }
-        SetEvent(wakeEvent_);
     }
 
     void HandleRawInput(HRAWINPUT hRaw) {
@@ -245,61 +292,78 @@ private:
     }
 
     void HandleCommand(UINT cmd) {
-        std::lock_guard<std::mutex> lk(configMutex_);
+        // Never hold configMutex_ across Shell/Tray/Registry/SystemParametersInfo calls!
+        bool needTooltipUpdate = false;
+        bool openConfigFile = false;
+        std::wstring cfgPathCopy;
+        ThemePreset presetForTip = ThemePreset::Mist;
+        bool enabledForTip = userEnabled_.load(std::memory_order_acquire);
+
         switch (cmd) {
         case CMD_TOGGLE_ENABLE: {
-            bool next = !userEnabled_.load(std::memory_order_acquire);
-            userEnabled_.store(next, std::memory_order_release);
-            tray_.UpdateTooltip(next, configMgr_->Get().preset);
+            enabledForTip = !enabledForTip;
+            userEnabled_.store(enabledForTip, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                presetForTip = configMgr_->Get().preset;
+            }
+            needTooltipUpdate = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
         }
         case CMD_PRESET_MIST:
-            configMgr_->SetPreset(ThemePreset::Mist);
-            tray_.UpdateTooltip(userEnabled_.load(), ThemePreset::Mist);
-            configDirty_.store(true, std::memory_order_release);
-            SetEvent(wakeEvent_);
-            break;
         case CMD_PRESET_SKYDIVE:
-            configMgr_->SetPreset(ThemePreset::Skydive);
-            tray_.UpdateTooltip(userEnabled_.load(), ThemePreset::Skydive);
-            configDirty_.store(true, std::memory_order_release);
-            SetEvent(wakeEvent_);
-            break;
         case CMD_PRESET_OBSIDIAN:
-            configMgr_->SetPreset(ThemePreset::Obsidian);
-            tray_.UpdateTooltip(userEnabled_.load(), ThemePreset::Obsidian);
+        case CMD_PRESET_PURE: {
+            ThemePreset nextPreset = ThemePreset::Mist;
+            if (cmd == CMD_PRESET_SKYDIVE) nextPreset = ThemePreset::Skydive;
+            else if (cmd == CMD_PRESET_OBSIDIAN) nextPreset = ThemePreset::Obsidian;
+            else if (cmd == CMD_PRESET_PURE) nextPreset = ThemePreset::Pure;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->SetPreset(nextPreset);
+            }
+            presetForTip = nextPreset;
+            needTooltipUpdate = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
-        case CMD_PRESET_PURE:
-            configMgr_->SetPreset(ThemePreset::Pure);
-            tray_.UpdateTooltip(userEnabled_.load(), ThemePreset::Pure);
-            configDirty_.store(true, std::memory_order_release);
-            SetEvent(wakeEvent_);
-            break;
+        }
         case CMD_TOGGLE_HIDE_ARROW:
-            configMgr_->Mutable().hideSystemArrow = !configMgr_->Get().hideSystemArrow;
-            configMgr_->Save();
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().hideSystemArrow = !configMgr_->Get().hideSystemArrow;
+                configMgr_->Save();
+            }
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
         case CMD_TOGGLE_CLICK_PULSE:
-            configMgr_->Mutable().clickPulse = !configMgr_->Get().clickPulse;
-            configMgr_->Save();
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().clickPulse = !configMgr_->Get().clickPulse;
+                configMgr_->Save();
+            }
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
         case CMD_TOGGLE_FULLSCREEN:
-            configMgr_->Mutable().pauseInFullscreen = !configMgr_->Get().pauseInFullscreen;
-            configMgr_->Save();
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().pauseInFullscreen = !configMgr_->Get().pauseInFullscreen;
+                configMgr_->Save();
+            }
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
         case CMD_OPEN_CONFIG:
-            configMgr_->Save();
-            ShellExecuteW(nullptr, L"open", configMgr_->Path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Save();
+                cfgPathCopy = configMgr_->Path();
+            }
+            openConfigFile = true;
             break;
         case CMD_TOGGLE_AUTOSTART:
             TrayUI::SetAutoStartEnabled(!TrayUI::IsAutoStartEnabled());
@@ -312,6 +376,13 @@ private:
             break;
         default:
             break;
+        }
+
+        if (needTooltipUpdate) {
+            tray_.UpdateTooltip(enabledForTip, presetForTip);
+        }
+        if (openConfigFile && !cfgPathCopy.empty()) {
+            ShellExecuteW(nullptr, L"open", cfgPathCopy.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
     }
 
@@ -362,16 +433,32 @@ private:
             HandleCommand(LOWORD(wParam));
             return 0;
 
+        case WM_APP_UPDATE_TRAY: {
+            ThemePreset preset = ThemePreset::Mist;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                preset = configMgr_->Get().preset;
+            }
+            tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), preset);
+            return 0;
+        }
+
+        case WM_APP_REFRESH_TOPMOST:
+            D3DRenderer::RefreshOverlayTopmost(activeOverlays_);
+            return 0;
+
+        case WM_APP_DESTROY_RETIRED:
+            DestroyRetiredOverlaysOnMainThread();
+            return 0;
+
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
-            displayChanged_.store(true, std::memory_order_release);
-            SetEvent(wakeEvent_);
+            RebuildOverlayWindowsOnMainThread();
             return 0;
 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                displayChanged_.store(true, std::memory_order_release);
-                SetEvent(wakeEvent_);
+                RebuildOverlayWindowsOnMainThread();
             }
             return TRUE;
 
@@ -396,23 +483,62 @@ private:
         }
     }
 
+    static HANDLE CreateHighResFrameTimer() {
+        HANDLE h = CreateWaitableTimerExW(
+            nullptr, nullptr,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS);
+        if (!h) {
+            h = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+        return h;
+    }
+
+    void WaitBoundedSec(HANDLE timer, double seconds) const {
+        const double clamped = std::clamp(seconds, 0.0005, 0.060);
+        if (timer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(clamped * 10000000.0);
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                HANDLE waitHandles[2] = { stopEvent_, timer };
+                WaitForMultipleObjects(2, waitHandles, FALSE, static_cast<DWORD>(clamped * 1000.0) + 15);
+                return;
+            }
+        }
+        WaitForSingleObject(stopEvent_, static_cast<DWORD>(std::max(1.0, clamped * 1000.0)));
+    }
+
     void RenderThreadMain() {
-        // Elevate render thread slightly for ultra-consistent high-refresh-rate pacing
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         timeBeginPeriod(1);
+
+        HANDLE frameTimer = CreateHighResFrameTimer();
 
         D3DRenderer renderer;
         CursorGuard cursorGuard;
         MotionEngine motion;
 
-        if (!renderer.Initialize(hInstance_)) {
+        if (!renderer.InitializeDeviceOnly()) {
+            if (frameTimer) CloseHandle(frameTimer);
             timeEndPeriod(1);
+            CoUninitialize();
             return;
         }
         cursorGuard.Initialize();
 
+        uint64_t attachedGen = 0;
+        std::vector<MonitorWindowDesc> currentDescs;
+        {
+            std::lock_guard<std::mutex> lk(overlayMutex_);
+            currentDescs = sharedOverlayDescs_;
+            attachedGen = overlayGen_;
+        }
+        renderer.AttachMonitors(currentDescs);
+
         POINT initPt{};
-        GetCursorPos(&initPt);
+        if (!GetCursorPos(&initPt)) {
+            initPt = { 0, 0 };
+        }
         motion.Reset(
             static_cast<float>(initPt.x),
             static_cast<float>(initPt.y),
@@ -431,6 +557,7 @@ private:
         bool needFinalStaticFrame = true;
         ULONGLONG lastHotReloadCheckMs = GetTickCount64();
         ULONGLONG lastTopmostCheckMs = GetTickCount64();
+        double nextFrameDeadlineSec = NowSec();
 
         std::vector<PendingSample> localSamples;
         std::vector<PendingClick> localClicks;
@@ -438,37 +565,56 @@ private:
         localClicks.reserve(16);
 
         while (running_.load(std::memory_order_acquire)) {
-            // Drain render-thread overlay window messages (non-blocking)
-            MSG rmsg{};
-            while (PeekMessageW(&rmsg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&rmsg);
-                DispatchMessageW(&rmsg);
+            // 1. Check if mainThread rebuilt overlay HWNDs (display change / DPI change / resume)
+            uint64_t desiredGen = 0;
+            {
+                std::lock_guard<std::mutex> lk(overlayMutex_);
+                desiredGen = overlayGen_;
+                if (desiredGen != attachedGen) {
+                    currentDescs = sharedOverlayDescs_;
+                }
             }
+            if (desiredGen != attachedGen) {
+                // Detach all DComp targets from old HWNDs BEFORE signaling mainThread to destroy them
+                renderer.DetachMonitors();
+                {
+                    std::lock_guard<std::mutex> lk(overlayMutex_);
+                    for (const auto& old : pendingRetireOverlays_) {
+                        readyToDestroyOverlays_.push_back(old);
+                    }
+                    pendingRetireOverlays_.clear();
+                }
+                PostMessageW(hostHwnd_, WM_APP_DESTROY_RETIRED, 0, 0);
 
-            // Rebuild monitor overlays if resolution/monitors changed or resumed from sleep
-            if (displayChanged_.exchange(false, std::memory_order_acq_rel)) {
-                renderer.HandleDeviceLostIfNeeded();
-                renderer.RebuildMonitors();
+                renderer.HandleDeviceLostIfNeeded(currentDescs);
+                renderer.AttachMonitors(currentDescs);
+                attachedGen = desiredGen;
+                needFinalStaticFrame = true;
+            } else if (renderer.NeedsDeviceReset()) {
+                renderer.HandleDeviceLostIfNeeded(currentDescs);
                 needFinalStaticFrame = true;
             }
 
-            // Periodic config.json hot-reload check (every 600ms)
+            // 2. Periodic config.json hot-reload check (every 800ms; never calls Tray UI from render thread!)
             ULONGLONG tickMs = GetTickCount64();
             bool cfgWasDirty = configDirty_.exchange(false, std::memory_order_acq_rel);
-            if (cfgWasDirty || (tickMs - lastHotReloadCheckMs >= 600)) {
+            if (cfgWasDirty || (tickMs - lastHotReloadCheckMs >= 800)) {
                 lastHotReloadCheckMs = tickMs;
-                std::lock_guard<std::mutex> lk(configMutex_);
-                bool reloaded = configMgr_->PollHotReload();
-                if (reloaded) {
-                    tray_.UpdateTooltip(userEnabled_.load(), configMgr_->Get().preset);
+                bool reloaded = false;
+                {
+                    std::lock_guard<std::mutex> lk(configMutex_);
+                    reloaded = configMgr_->PollHotReload();
+                    if (cfgWasDirty || reloaded) {
+                        activeCfg = configMgr_->Get();
+                        needFinalStaticFrame = true;
+                    }
                 }
-                if (cfgWasDirty || reloaded) {
-                    activeCfg = configMgr_->Get();
-                    needFinalStaticFrame = true;
+                if (reloaded) {
+                    PostMessageW(hostHwnd_, WM_APP_UPDATE_TRAY, 0, 0);
                 }
             }
 
-            // Pull queued Raw Input samples & clicks
+            // 3. Pull queued Raw Input samples & clicks
             localSamples.clear();
             localClicks.clear();
             {
@@ -479,8 +625,72 @@ private:
 
             double nowSec = NowSec();
             POINT curPt{};
-            GetCursorPos(&curPt);
+            bool desktopAccessible = (GetCursorPos(&curPt) != FALSE);
+            if (!desktopAccessible) {
+                curPt = lastSeenPt;
+            }
 
+            const bool effectiveEnabled =
+                userEnabled_.load(std::memory_order_acquire) &&
+                !menuOpen_.load(std::memory_order_acquire);
+
+            auto overlays = renderer.GetOverlayWindows();
+            CursorGuardState guard = cursorGuard.Update(
+                effectiveEnabled,
+                activeCfg.hideSystemArrow,
+                activeCfg.pauseInFullscreen,
+                desktopAccessible,
+                curPt,
+                overlays);
+
+            const bool visible = (guard.mode != CursorControlMode::Suspended);
+            const bool showCursorShape = (guard.mode == CursorControlMode::CustomCursorAndTrail);
+
+            const bool prevVisible = (prevMode != CursorControlMode::Suspended);
+            if (guard.mode != prevMode || guard.shape != prevShape) {
+                prevMode = guard.mode;
+                prevShape = guard.shape;
+                needFinalStaticFrame = true;
+                if (!visible || !prevVisible) {
+                    motion.Reset(
+                        static_cast<float>(curPt.x),
+                        static_cast<float>(curPt.y),
+                        nowSec,
+                        renderer.GetDpiScaleAt(curPt),
+                        guard.shape);
+                    lastSeenPt = curPt;
+                }
+            }
+
+            // 4. When Suspended (elevated installer, UAC Secure Desktop, hung app, spinning wait cursor,
+            //    Win11 Control Center, IME candidate window, fullscreen game, or paused):
+            //    Never push motion samples and NEVER busy-spin! Clear overlay once and sleep cleanly.
+            if (!visible) {
+                if (desktopAccessible) {
+                    lastSeenPt = curPt;
+                }
+                if (needFinalStaticFrame) {
+                    MotionSnapshot emptySnap{};
+                    renderer.RenderFrame(emptySnap, activeCfg, false, false);
+                    needFinalStaticFrame = false;
+                }
+
+                if (!desktopAccessible) {
+                    // UAC Secure Desktop or Lock Screen: gentle 60ms low-power poll
+                    WaitForSingleObject(stopEvent_, 60);
+                } else if (!localSamples.empty() || !localClicks.empty()) {
+                    // Mouse is actively moving over an elevated installer / Control Center / IME:
+                    // throttle to ~70Hz (< 0.1% CPU) instead of busy-spinning at 100% CPU!
+                    WaitBoundedSec(frameTimer, 0.014);
+                } else {
+                    HANDLE waitHandles[2] = { stopEvent_, wakeEvent_ };
+                    WaitForMultipleObjects(2, waitHandles, FALSE, 50);
+                }
+                nextFrameDeadlineSec = NowSec();
+                continue;
+            }
+
+            // 5. Active desktop mode: feed Raw Input samples & clicks into MotionEngine
             for (const auto& s : localSamples) {
                 motion.PushSample(s.x, s.y, s.t);
             }
@@ -494,67 +704,56 @@ private:
                 needFinalStaticFrame = true;
             }
 
-            // Gently refresh topmost Z-order every ~1.5s while active so newly opened normal windows don't bury us
+            // Gently ask mainThread to refresh topmost Z-order only while actively visible & moving
             if (!localSamples.empty() && (tickMs - lastTopmostCheckMs >= 1500)) {
                 lastTopmostCheckMs = tickMs;
-                renderer.RefreshTopmost();
+                PostMessageW(hostHwnd_, WM_APP_REFRESH_TOPMOST, 0, 0);
             }
-
-            const bool effectiveEnabled =
-                userEnabled_.load(std::memory_order_acquire) &&
-                !menuOpen_.load(std::memory_order_acquire);
-
-            auto overlays = renderer.GetOverlayWindows();
-            CursorGuardState guard = cursorGuard.Update(
-                effectiveEnabled,
-                activeCfg.hideSystemArrow,
-                activeCfg.pauseInFullscreen,
-                curPt,
-                overlays);
-
-            if (guard.mode != prevMode || guard.shape != prevShape) {
-                prevMode = guard.mode;
-                prevShape = guard.shape;
-                needFinalStaticFrame = true;
-                if (guard.mode == CursorControlMode::Suspended) {
-                    motion.Reset(
-                        static_cast<float>(curPt.x),
-                        static_cast<float>(curPt.y),
-                        nowSec,
-                        renderer.GetDpiScaleAt(curPt),
-                        guard.shape);
-                }
-            }
-
-            bool visible = (guard.mode != CursorControlMode::Suspended);
-            bool showCursorShape = (guard.mode == CursorControlMode::CustomCursorAndTrail);
 
             float dpiScale = renderer.GetDpiScaleAt(curPt);
             MotionSnapshot snap = motion.Step(nowSec, dpiScale, activeCfg, showCursorShape, guard.shape);
 
             if (!snap.isIdle || needFinalStaticFrame) {
-                renderer.RenderFrame(snap, activeCfg, showCursorShape, visible);
+                renderer.RenderFrame(snap, activeCfg, showCursorShape, true);
                 needFinalStaticFrame = false;
 
-                if (!snap.isIdle && visible) {
-                    // Sync cleanly to native refresh rate of the active monitor (e.g. 160Hz)
-                    renderer.WaitForVBlankAt(curPt);
+                if (!snap.isIdle) {
+                    // Pace smoothly to the active monitor's exact native refresh rate (e.g. 160Hz / 240Hz / 60Hz)
+                    // using a strictly bounded high-resolution waitable timer — NEVER stalls in WaitForVBlank / DwmFlush!
+                    const double intervalSec = 1.0 / static_cast<double>(std::max(renderer.GetRefreshHzAt(curPt), 30.0f));
+                    double nowAfter = NowSec();
+                    if (nextFrameDeadlineSec < nowAfter - intervalSec) {
+                        nextFrameDeadlineSec = nowAfter + intervalSec;
+                    } else {
+                        nextFrameDeadlineSec += intervalSec;
+                    }
+                    double remainSec = nextFrameDeadlineSec - nowAfter;
+                    if (remainSec > 0.0004) {
+                        WaitBoundedSec(frameTimer, remainSec);
+                    }
+                } else {
+                    nextFrameDeadlineSec = NowSec();
                 }
             } else {
-                // Zero-CPU / Zero-GPU idle sleep: wake instantly on any Raw Input mouse movement,
-                // or check periodically (45ms) for hover cursor shape changes or window changes.
-                WaitForSingleObject(wakeEvent_, 45);
+                // Zero-CPU / Zero-GPU idle sleep: wake instantly on Raw Input movement,
+                // or check periodically (45ms) for hover cursor shape / window changes.
+                HANDLE waitHandles[2] = { stopEvent_, wakeEvent_ };
+                WaitForMultipleObjects(2, waitHandles, FALSE, 45);
+                nextFrameDeadlineSec = NowSec();
             }
         }
 
         cursorGuard.Shutdown();
         renderer.Shutdown();
+        if (frameTimer) CloseHandle(frameTimer);
         timeEndPeriod(1);
+        CoUninitialize();
     }
 
     HINSTANCE hInstance_ = nullptr;
     HWND hostHwnd_ = nullptr;
     HANDLE wakeEvent_ = nullptr;
+    HANDLE stopEvent_ = nullptr;
     double qpcFreq_ = 1.0;
 
     std::unique_ptr<ConfigManager> configMgr_;
@@ -562,6 +761,15 @@ private:
 
     std::mutex configMutex_;
     std::mutex inputMutex_;
+    std::mutex overlayMutex_;
+
+    // Main-thread owned live overlay HWNDs + async retire handshake lists
+    std::vector<MonitorWindowDesc> activeOverlays_;
+    std::vector<MonitorWindowDesc> sharedOverlayDescs_;
+    std::vector<MonitorWindowDesc> pendingRetireOverlays_;
+    std::vector<MonitorWindowDesc> readyToDestroyOverlays_;
+    uint64_t overlayGen_ = 0;
+
     std::vector<PendingSample> pendingSamples_;
     std::vector<PendingClick> pendingClicks_;
     std::vector<BYTE> rawBuf_;
@@ -569,7 +777,6 @@ private:
     std::atomic<bool> running_{ false };
     std::atomic<bool> userEnabled_{ true };
     std::atomic<bool> menuOpen_{ false };
-    std::atomic<bool> displayChanged_{ false };
     std::atomic<bool> configDirty_{ false };
 
     std::thread renderThread_;

@@ -42,10 +42,12 @@ public:
     static void EmergencyRestoreSystemCursors();
 
     // Update hiding state and detect exact active cursor shape.
+    // desktopAccessible is false when UAC Secure Desktop or Lock Screen is active.
     CursorGuardState Update(
         bool userEnabled,
         bool wantHideSystemCursors,
         bool pauseInFullscreen,
+        bool desktopAccessible,
         POINT cursorPt,
         const std::vector<HWND>& overlayWindows);
 
@@ -57,6 +59,7 @@ private:
     bool CreateTransparentCursorSlots();
     void SetCursorsHidden(bool hide);
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
+    bool IsBusyWaitCursor(HCURSOR hCur) const;
     bool IsFullscreenAppActive() const;
     bool IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows);
@@ -77,6 +80,7 @@ private:
     ULONGLONG lastZOrderPollMs_ = 0;
     ULONGLONG lastOcclusionChangeMs_ = 0;
     ULONGLONG lastFullscreenCheckMs_ = 0;
+    ULONGLONG lastEmergencyRestoreMs_ = 0;
     bool cachedFullscreen_ = false;
 };
 

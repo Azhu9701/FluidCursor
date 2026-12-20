@@ -25,12 +25,12 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
   - **跨形态丝滑过渡**：不同形态切换时在 2D 距离场中连续液态形变（带 145ms 三次缓动与中途折返无跳变倒带）；窗口边缘滑向四角时，双向拉伸箭头直接沿最短角顺滑旋转对准。
   - **速度驱动彗星融合**：低速精确定位或未开始变形前零尾迹、零晃动；高速甩动时任意形态顺滑融进 Catmull-Rom 圆头尖尾拖尾，停下后直接舒展恢复为当前目标形态。
 - **原生极致性能（零卡顿）**：
-  - 纯 **C++20 静态编译单文件（~405 KB）**，无 Electron、无 .NET GC 停顿、零第三方运行库依赖。
-  - **Direct3D 11 + DirectComposition** 硬件预乘 Alpha 合成（`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`），点击、拖拽、滚轮 100% 跨进程穿透。
-  - **多显示器独立 VBlank 同步**（如 4K 160Hz 主屏不被 60Hz 副屏拖慢）+ `Per-Monitor DPI V2` 自动适配。
+  - 纯 **C++20 静态编译单文件（~413 KB）**，无 Electron、无 .NET GC 停顿、零第三方运行库依赖。
+  - **Direct3D 11 + DirectComposition** 硬件预乘 Alpha 合成（`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`），点击、拖拽、滚轮 100% 跨进程穿透；窗口消息主线程与 GPU 渲染线程彻底解耦，杜绝“未响应”假死。
+  - **多显示器原生刷新率高精度独立定时同步**（如 4K 160Hz 主屏不被 60Hz 副屏拖慢，非阻塞 `Present` 永不因 UAC / 显卡切换卡死）+ `Per-Monitor DPI V2` 自动适配。
   - **Raw Input 独立线程采集** + **静止 0% CPU / 0% GPU 自动休眠**，一动鼠标微秒级唤醒。
 - **日常安全与防丢光标机制**：
-  - 每帧零延迟检测 Windows 10/11 高 Band 系统界面（快速设置控制栏 `ShellHost.exe` / `ShellExperienceHost.exe`、任务栏、开始菜单、托盘溢出面板、原生右键菜单、管理员提权窗口）及全屏游戏/视频，自动 0ms 退让显露原生光标，滑回普通应用无缝接管。
+  - 每帧零延迟检测 Windows 10/11 高 Band 系统界面（快速设置控制栏 `ShellHost.exe` / `ShellExperienceHost.exe`、任务栏、开始菜单、托盘溢出面板、原生右键菜单、**输入法选字框**、管理员提权安装程序、无响应窗口、系统转圈等待光标 `IDC_WAIT` / `IDC_APPSTARTING`、UAC 安全桌面）及全屏游戏/视频，自动平滑退让显露原生光标，滑回普通应用无缝接管。
   - **内核阻塞守卫进程（`--cursor-guardian`）**：平时 0% CPU 休眠等待，即便被任务管理器强杀也会在 1ms 内自动调用 `SPI_SETCURSORS` 还原全部系统鼠标图标；另附 `restore_cursor.ps1` 一键恢复脚本。
 
 ---
