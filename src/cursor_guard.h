@@ -61,12 +61,18 @@ private:
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
     bool IsBusyWaitCursor(HCURSOR hCur) const;
     bool IsFullscreenAppActive() const;
-    bool IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const;
+    bool IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows);
+
+    using GetWindowBandFn = BOOL(WINAPI*)(HWND, PDWORD);
 
     std::array<HCURSOR, kSlotCount> transparentCursors_{};
     std::array<HCURSOR, kSlotCount> savedCursors_{};
     std::array<HCURSOR, kSlotCount> sharedHandles_{};
+
+    GetWindowBandFn getWindowBand_ = nullptr;
+    DWORD selfOverlayBand_ = 1; // ZBID_DESKTOP by default; queried live from overlay HWND
+    bool selfBandQueried_ = false;
 
     bool initialized_ = false;
     bool selfElevated_ = false;
@@ -81,6 +87,7 @@ private:
     ULONGLONG lastOcclusionChangeMs_ = 0;
     ULONGLONG lastFullscreenCheckMs_ = 0;
     ULONGLONG lastEmergencyRestoreMs_ = 0;
+    ULONGLONG lastRestoreAttemptMs_ = 0;
     bool cachedFullscreen_ = false;
 };
 

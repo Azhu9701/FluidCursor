@@ -135,6 +135,54 @@ bool IsHighBandClassName(const wchar_t* cls) {
     return false;
 }
 
+// Windows 10/11 Z-Order Band IDs (returned by user32!GetWindowBand)
+constexpr DWORD kZbidDefault                = 0;
+constexpr DWORD kZbidDesktop                = 1;
+constexpr DWORD kZbidUIAccess               = 2;
+constexpr DWORD kZbidImmersiveBackground    = 12;
+constexpr DWORD kZbidGenuineWindows         = 14;
+constexpr DWORD kZbidImmersiveRestricted    = 15;
+constexpr DWORD kZbidLock                   = 17;
+constexpr DWORD kZbidAboveLockUX            = 18;
+
+// Returns true when `targetBand` sits strictly above `selfBand` in Windows' visual Z-band hierarchy.
+bool IsBandAboveSelf(DWORD targetBand, DWORD selfBand) {
+    if (targetBand == kZbidDefault || targetBand == selfBand) return false;
+    if (targetBand == kZbidImmersiveBackground) return false; // sits below standard desktop
+
+    if (selfBand == kZbidDesktop || selfBand == kZbidDefault) {
+        // Every non-desktop, non-background band (UIAccess, Immersive Notification / OpenWith,
+        // Shell Flyouts, System Tools, Lock, etc.) renders strictly above ZBID_DESKTOP.
+        return true;
+    }
+
+    if (selfBand == kZbidUIAccess) {
+        // ZBID_UIACCESS renders above standard immersive/shell/system-tools bands,
+        // but still sits below Genuine Windows, Restricted, Lock, and Above-Lock UX bands.
+        return targetBand == kZbidGenuineWindows ||
+               targetBand == kZbidImmersiveRestricted ||
+               targetBand == kZbidLock ||
+               targetBand == kZbidAboveLockUX ||
+               targetBand > kZbidAboveLockUX;
+    }
+
+    return targetBand > selfBand;
+}
+
+bool IsSecuritySystemProcessName(const wchar_t* exeName) {
+    static const wchar_t* kSecProcs[] = {
+        L"LockApp.exe",
+        L"CredentialUIBroker.exe",
+        L"ConsentUI.exe",
+        L"SmartScreen.exe",
+        L"UserAccountBroker.exe"
+    };
+    for (const wchar_t* k : kSecProcs) {
+        if (EqualsIgnoreCase(exeName, k)) return true;
+    }
+    return false;
+}
+
 bool IsHighBandProcessName(const wchar_t* exeName) {
     static const wchar_t* kProcs[] = {
         L"ShellHost.exe",
@@ -144,9 +192,14 @@ bool IsHighBandProcessName(const wchar_t* exeName) {
         L"SearchApp.exe",
         L"TextInputHost.exe",
         L"ScreenClippingHost.exe",
+        L"OpenWith.exe",
+        L"PickerHost.exe",
+        L"FilePicker.exe",
         L"LockApp.exe",
         L"CredentialUIBroker.exe",
         L"ConsentUI.exe",
+        L"SmartScreen.exe",
+        L"UserAccountBroker.exe",
         // Native Windows & popular Chinese IME host processes (run in ZBID_UIACCESS / high band)
         L"ChsIME.exe",
         L"ChtIME.exe",
@@ -205,6 +258,13 @@ bool CursorGuard::Initialize() {
     auto selfPriv = QueryTokenPrivileges(GetCurrentProcess());
     selfElevated_ = selfPriv.elevated;
     selfUIAccess_ = selfPriv.uiAccess;
+    selfOverlayBand_ = selfUIAccess_ ? kZbidUIAccess : kZbidDesktop;
+    selfBandQueried_ = false;
+
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        getWindowBand_ = reinterpret_cast<GetWindowBandFn>(GetProcAddress(hUser32, "GetWindowBand"));
+    }
 
     for (size_t i = 0; i < kSlotCount; ++i) {
         HCURSOR shared = LoadCursorW(nullptr, kSlots[i].idcId);
@@ -223,6 +283,8 @@ bool CursorGuard::Initialize() {
 
 void CursorGuard::Shutdown() {
     cursorsHidden_ = false;
+    selfBandQueried_ = false;
+    lastRestoreAttemptMs_ = 0;
     EmergencyRestoreSystemCursors();
 
     for (size_t i = 0; i < kSlotCount; ++i) {
@@ -262,8 +324,16 @@ void CursorGuard::SetCursorsHidden(bool hide) {
         }
         if (anySucceeded) {
             cursorsHidden_ = true;
+            lastRestoreAttemptMs_ = 0;
         }
     } else {
+        // Throttle retries if a prior restore failed transiently (e.g. restricted desktop switch)
+        ULONGLONG nowMs = GetTickCount64();
+        if (lastRestoreAttemptMs_ != 0 && (nowMs - lastRestoreAttemptMs_ < 250)) {
+            return;
+        }
+        lastRestoreAttemptMs_ = nowMs;
+
         bool allRestored = true;
         for (size_t i = 0; i < kSlotCount; ++i) {
             if (savedCursors_[i]) {
@@ -281,18 +351,23 @@ void CursorGuard::SetCursorsHidden(bool hide) {
             }
             sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
         }
-        if (!allRestored) {
+        bool restored = allRestored;
+        if (!restored) {
             // Rate-limit SPI_SETCURSORS fallback so transient desktop-switch errors never spam win32k
-            ULONGLONG nowMs = GetTickCount64();
             if (nowMs - lastEmergencyRestoreMs_ >= 1000) {
                 lastEmergencyRestoreMs_ = nowMs;
-                EmergencyRestoreSystemCursors();
+                if (SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0) != FALSE) {
+                    restored = true;
+                }
             }
             for (size_t i = 0; i < kSlotCount; ++i) {
                 sharedHandles_[i] = LoadCursorW(nullptr, kSlots[i].idcId);
             }
         }
-        cursorsHidden_ = false;
+        if (restored) {
+            cursorsHidden_ = false;
+            lastRestoreAttemptMs_ = 0;
+        }
     }
 }
 
@@ -349,18 +424,37 @@ bool CursorGuard::IsFullscreenAppActive() const {
     return false;
 }
 
-bool CursorGuard::IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const {
+bool CursorGuard::IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const {
     if (!rootHwnd && !hitHwnd) return false;
 
-    wchar_t cls[128]{};
-    if (hitHwnd && GetClassNameW(hitHwnd, cls, 128) > 0) {
-        if (IsHighBandClassName(cls)) {
+    // 1. Authoritative zero-latency Window Band check (catches OpenWith.exe / ZBID_IMMERSIVE_NOTIFICATION,
+    //    Quick Settings, Start Menu, Toasts, IME, Snap Assist, and any future high-band Windows UI!).
+    if (getWindowBand_) {
+        DWORD targetBand = 0;
+        HWND bandTarget = rootHwnd ? rootHwnd : hitHwnd;
+        if (getWindowBand_(bandTarget, &targetBand) && IsBandAboveSelf(targetBand, selfBand)) {
             return true;
         }
+        if (hitHwnd && hitHwnd != bandTarget) {
+            DWORD hitBand = 0;
+            if (getWindowBand_(hitHwnd, &hitBand) && IsBandAboveSelf(hitBand, selfBand)) {
+                return true;
+            }
+        }
     }
-    if (rootHwnd && rootHwnd != hitHwnd && GetClassNameW(rootHwnd, cls, 128) > 0) {
-        if (IsHighBandClassName(cls)) {
-            return true;
+
+    // 2. Class-name fallback for unsigned desktop builds (ZBID_DESKTOP)
+    if (selfBand <= kZbidDesktop) {
+        wchar_t cls[128]{};
+        if (hitHwnd && GetClassNameW(hitHwnd, cls, 128) > 0) {
+            if (IsHighBandClassName(cls)) {
+                return true;
+            }
+        }
+        if (rootHwnd && rootHwnd != hitHwnd && GetClassNameW(rootHwnd, cls, 128) > 0) {
+            if (IsHighBandClassName(cls)) {
+                return true;
+            }
         }
     }
 
@@ -392,7 +486,9 @@ bool CursorGuard::IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd) const 
         if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen) && pathLen > 0) {
             const wchar_t* slash = wcsrchr(pathBuf, L'\\');
             const wchar_t* exeName = slash ? (slash + 1) : pathBuf;
-            if (IsHighBandProcessName(exeName)) {
+            // Security/auth/lock dialogs always yield; other high-band shell processes yield when running in desktop band
+            if (IsSecuritySystemProcessName(exeName) ||
+                (selfBand <= kZbidDesktop && IsHighBandProcessName(exeName))) {
                 highBandOrElevated = true;
             }
         }
@@ -406,6 +502,14 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
     POINT pt,
     const std::vector<HWND>& overlayWindows) {
 
+    if (!selfBandQueried_ && !overlayWindows.empty() && getWindowBand_) {
+        DWORD queried = 0;
+        if (getWindowBand_(overlayWindows[0], &queried) && queried != kZbidDefault) {
+            selfOverlayBand_ = queried;
+            selfBandQueried_ = true;
+        }
+    }
+
     HWND hit = WindowFromPoint(pt);
     if (hit) {
         HWND hitRoot = GetAncestor(hit, GA_ROOT);
@@ -418,7 +522,10 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
             if (hit != cachedHit_ || hitRoot != cachedHitRoot_) {
                 cachedHit_ = hit;
                 cachedHitRoot_ = hitRoot;
-                cachedHitHighBand_ = IsHighBandOrElevatedWindow(hit, hitRoot);
+                cachedHitHighBand_ = IsHighBandOrElevatedWindow(hit, hitRoot, selfOverlayBand_);
+                // Invalidate Z-order cache immediately when crossing into a new window so occlusion
+                // is detected with 0ms lag instead of waiting up to 40ms!
+                lastZOrderPollMs_ = 0;
             }
             if (cachedHitHighBand_) {
                 return true;
@@ -483,9 +590,12 @@ CursorGuardState CursorGuard::Update(
     result.mode = CursorControlMode::Suspended;
     result.shape = CursorShape::Arrow;
 
-    // During UAC Secure Desktop or Lock Screen, our desktop is not active:
-    // immediately suspend rendering without hammering SetSystemCursor / SPI_SETCURSORS.
+    // During UAC Secure Desktop or Lock Screen, Default and Winlogon desktops share
+    // WinSta0's global system cursor slots: restore native cursors immediately so the
+    // UAC / Lock screen never loses its visible mouse pointer!
+    // (SetCursorsHidden guards with cursorsHidden_ and 250ms/1000ms throttling.)
     if (!desktopAccessible) {
+        SetCursorsHidden(false);
         return result;
     }
 
@@ -508,14 +618,8 @@ CursorGuardState CursorGuard::Update(
 
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci)) {
-        // ERROR_ACCESS_DENIED occurs on UAC Secure Desktop / session switch; don't thrash cursors.
-        if (GetLastError() != ERROR_ACCESS_DENIED) {
-            SetCursorsHidden(false);
-        }
-        return result;
-    }
-    if ((ci.flags & CURSOR_SHOWING) == 0) {
+    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0) {
+        // Restore native cursors immediately (including ERROR_ACCESS_DENIED on UAC Secure Desktop)
         SetCursorsHidden(false);
         return result;
     }
