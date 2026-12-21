@@ -349,6 +349,7 @@ bool ConfigManager::Load() {
     ExtractJsonBool(content, "pauseInFullscreen", config_.pauseInFullscreen);
     ExtractJsonBool(content, "clickPulse", config_.clickPulse);
     ExtractJsonBool(content, "directionalRecovery", config_.directionalRecovery);
+    ExtractJsonBool(content, "followMoveDirection", config_.followMoveDirection);
     ExtractJsonFloat(content, "glowStrength", config_.glowStrength);
     ExtractJsonFloat(content, "autoHideDelaySec", config_.autoHideDelaySec);
     ExtractJsonInt(content, "maxTrailNodes", config_.maxTrailNodes);
@@ -356,22 +357,42 @@ bool ConfigManager::Load() {
     ExtractJsonString(content, "customAccent", config_.customAccentHex);
     ExtractJsonString(content, "customTrailColor", config_.customTrailHex);
 
-    // Clamp to sane bounds
-    config_.arrowSize        = std::clamp(config_.arrowSize, 12.0f, 56.0f);
-    config_.trailWidth       = std::clamp(config_.trailWidth, 3.0f, 32.0f);
-    config_.trailDurationMs  = std::clamp(config_.trailDurationMs, 60.0f, 600.0f);
-    config_.trailOpacity     = std::clamp(config_.trailOpacity, 0.05f, 1.0f);
-    config_.arrowOpacity     = std::clamp(config_.arrowOpacity, 0.2f, 1.0f);
-    config_.morphStartSpeed  = std::clamp(config_.morphStartSpeed, 40.0f, 1200.0f);
-    config_.morphFullSpeed   = std::clamp(config_.morphFullSpeed, config_.morphStartSpeed + 120.0f, 4000.0f);
-    config_.morphInMs        = std::clamp(config_.morphInMs, 15.0f, 300.0f);
-    config_.morphOutMs       = std::clamp(config_.morphOutMs, 30.0f, 500.0f);
-    config_.glowStrength     = std::clamp(config_.glowStrength, 0.0f, 1.0f);
-    config_.autoHideDelaySec = std::clamp(config_.autoHideDelaySec, 0.0f, 300.0f);
-    config_.maxTrailNodes    = std::clamp(config_.maxTrailNodes, 12, 48);
-
+    ClampConfig(config_);
     TouchWriteTime();
     return true;
+}
+
+void ConfigManager::ClampConfig(AppConfig& cfg) {
+    cfg.arrowSize        = std::clamp(cfg.arrowSize, 12.0f, 56.0f);
+    cfg.trailWidth       = std::clamp(cfg.trailWidth, 3.0f, 32.0f);
+    cfg.trailDurationMs  = std::clamp(cfg.trailDurationMs, 60.0f, 600.0f);
+    cfg.trailOpacity     = std::clamp(cfg.trailOpacity, 0.05f, 1.0f);
+    cfg.arrowOpacity     = std::clamp(cfg.arrowOpacity, 0.2f, 1.0f);
+    cfg.morphStartSpeed  = std::clamp(cfg.morphStartSpeed, 40.0f, 1200.0f);
+    cfg.morphFullSpeed   = std::clamp(cfg.morphFullSpeed, cfg.morphStartSpeed + 120.0f, 4000.0f);
+    cfg.morphInMs        = std::clamp(cfg.morphInMs, 15.0f, 300.0f);
+    cfg.morphOutMs       = std::clamp(cfg.morphOutMs, 30.0f, 500.0f);
+    cfg.glowStrength     = std::clamp(cfg.glowStrength, 0.0f, 1.0f);
+    cfg.autoHideDelaySec = std::clamp(cfg.autoHideDelaySec, 0.0f, 300.0f);
+    cfg.maxTrailNodes    = std::clamp(cfg.maxTrailNodes, 12, 48);
+}
+
+COLORREF ConfigManager::ParseHexToColorRef(const std::string& hex, COLORREF fallback) {
+    float r = 0, g = 0, b = 0;
+    if (!ParseHexRGB(hex, r, g, b)) return fallback;
+    BYTE rb = static_cast<BYTE>(std::clamp(std::lround(r * 255.0f), 0L, 255L));
+    BYTE gb = static_cast<BYTE>(std::clamp(std::lround(g * 255.0f), 0L, 255L));
+    BYTE bb = static_cast<BYTE>(std::clamp(std::lround(b * 255.0f), 0L, 255L));
+    return RGB(rb, gb, bb);
+}
+
+std::string ConfigManager::ColorRefToHex(COLORREF color) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+                  static_cast<unsigned>(GetRValue(color)),
+                  static_cast<unsigned>(GetGValue(color)),
+                  static_cast<unsigned>(GetBValue(color)));
+    return std::string(buf);
 }
 
 bool ConfigManager::Save() const {
@@ -395,6 +416,7 @@ bool ConfigManager::Save() const {
     ofs << "  \"pauseInFullscreen\": " << (config_.pauseInFullscreen ? "true" : "false") << ",\n";
     ofs << "  \"clickPulse\": " << (config_.clickPulse ? "true" : "false") << ",\n";
     ofs << "  \"directionalRecovery\": " << (config_.directionalRecovery ? "true" : "false") << ",\n";
+    ofs << "  \"followMoveDirection\": " << (config_.followMoveDirection ? "true" : "false") << ",\n";
     ofs << "  \"glowStrength\": " << config_.glowStrength << ",\n";
     ofs << "  \"autoHideDelaySec\": " << config_.autoHideDelaySec << ",\n";
     ofs << "  \"maxTrailNodes\": " << config_.maxTrailNodes << ",\n";
@@ -436,6 +458,21 @@ void ConfigManager::SetTrailStyle(TrailStyle style) {
 
 void ConfigManager::SetAutoHideDelaySec(float sec) {
     config_.autoHideDelaySec = std::clamp(sec, 0.0f, 300.0f);
+    Save();
+    TouchWriteTime();
+}
+
+void ConfigManager::UpdateConfig(const AppConfig& cfg, bool saveToDisk) {
+    config_ = cfg;
+    ClampConfig(config_);
+    if (saveToDisk) {
+        Save();
+        TouchWriteTime();
+    }
+}
+
+void ConfigManager::ResetToDefaults() {
+    config_ = AppConfig{};
     Save();
     TouchWriteTime();
 }

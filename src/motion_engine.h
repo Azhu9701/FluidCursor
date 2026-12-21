@@ -130,6 +130,7 @@ private:
     float moveDirY_ = -0.89879f;
     float moveAngle_ = kRestAngleRad;
     float renderAngle_ = kRestAngleRad;
+    float followWeight_ = 0.0f; // Smooth blend [0..1] for pointing arrow along move direction
 
     // CW (+) / CCW (-) curvature tracking for winding-aware bloom recovery
     float curveSpinSmooth_ = 0.0f;

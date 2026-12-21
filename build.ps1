@@ -28,6 +28,7 @@ $sources = @(
     "src\cursor_guard.cpp",
     "src\motion_engine.cpp",
     "src\d3d_renderer.cpp",
+    "src\settings_ui.cpp",
     "src\tray_ui.cpp"
 )
 
@@ -48,7 +49,9 @@ $libs = @(
     "d3dcompiler.lib",
     "winmm.lib",
     "windowscodecs.lib",
-    "shcore.lib"
+    "shcore.lib",
+    "comctl32.lib",
+    "comdlg32.lib"
 ) -join " "
 
 $clCmd = "cl.exe /nologo /std:c++20 /EHsc /W4 /WX- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN $optFlags /Fo`"build\\`" /Fe`"build\FluidCursor.exe`" $($sources -join ' ') /link $linkFlags $libs"

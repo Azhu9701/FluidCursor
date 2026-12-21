@@ -60,17 +60,18 @@ struct AppConfig {
     // Velocity-driven morph tuning (logical DIPs/sec)
     float morphStartSpeed = 240.0f; // Below this: crisp cursor with zero trail
     float morphFullSpeed = 1050.0f; // Above this: fully morphed into fluid trail
-    float morphInMs = 42.0f;        // Fast melt into trail on swipe
-    float morphOutMs = 105.0f;      // Smooth, natural bloom back on stop
+    float morphInMs = 60.0f;        // Fluid centroid melt into trail on swipe
+    float morphOutMs = 120.0f;      // Smooth, natural bloom back on stop
 
     // Behavior & performance toggles
     bool hideSystemArrow = true;
     bool pauseInFullscreen = true;
     bool clickPulse = true;
-    bool directionalRecovery = true; // CW/CCW curvature-aware bloom & angular settle
+    bool directionalRecovery = true;  // CW/CCW curvature-aware bloom & angular settle
+    bool followMoveDirection = true;  // Rotate arrow smoothly to point along movement direction
     float glowStrength = 0.18f;
-    float autoHideDelaySec = 0.0f;   // 0 = disabled; >0 = smoothly fade out cursor after N idle seconds
-    int maxTrailNodes = 28;          // 12..48 spline nodes (28 balances silky curve & low-end GPU speed)
+    float autoHideDelaySec = 0.0f;    // 0 = disabled; >0 = smoothly fade out cursor after N idle seconds
+    int maxTrailNodes = 28;           // 12..48 spline nodes (28 balances silky curve & low-end GPU speed)
 
     // Custom hex colors (active when preset == "custom")
     std::string customColorHex = "#DCE4F0";
@@ -97,6 +98,12 @@ public:
     void SetCursorStyle(CursorStyle style);
     void SetTrailStyle(TrailStyle style);
     void SetAutoHideDelaySec(float sec);
+    void UpdateConfig(const AppConfig& cfg, bool saveToDisk);
+    void ResetToDefaults();
+
+    static void ClampConfig(AppConfig& cfg);
+    static COLORREF ParseHexToColorRef(const std::string& hex, COLORREF fallback);
+    static std::string ColorRefToHex(COLORREF color);
 
 private:
     void TouchWriteTime();

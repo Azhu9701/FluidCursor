@@ -23,12 +23,13 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 - **统一 SDF 液态变形融合（支持全 9 种常用系统指针形态）**：
   - 完整适配 **标准箭头、小手、文字输入竖线（I-Beam）、四向窗口拉伸箭头（`↔` / `↕` / `↖↘` / `↗↙`）、精密十字准星、四向移动箭头**，视觉材质、圆角与柔和投影浑然一体；非标准应用自定义光标（如画笔、特殊游戏准星）自动保留原生显示。
   - **跨形态丝滑过渡**：不同形态切换时在 2D 距离场中连续液态形变（带 145ms 三次缓动与中途折返无跳变倒带）；窗口边缘滑向四角时，双向拉伸箭头直接沿最短角顺滑旋转对准。
-  - **速度驱动彗星融合 & 顺逆时针惯性回正**：低速精确定位或未开始变形前零尾迹、零晃动；高速甩动时任意形态顺滑融进 Catmull-Rom 圆头尖尾拖尾；停下回正时自动计算轨迹**顺时针 / 逆时针有向曲率**，顺应手腕惯性方向自然旋正并带微妙非对称展翼动画。
-- **深度自定义样式、拖尾、配色与静止自动隐藏**：
-  - **4 种指针样式**：`skydive`（圆角无柄箭头）、`classic`（经典带柄锐角箭头）、`osu`（osu! 风格圆环准星）、`dot`（极简悬浮光点），右键托盘一键切换。
+  - **斜边/质心液态变形 & 实时方向跟随**：低速精确定位或未开始变形前零尾迹、热区 1:1 锁死尖端；移动时箭头自动顺滑旋转**实时指向移动方向**，停下后优雅回正；高速甩动时箭头前端与底座同时向**斜边视觉质心**柔和收拢成泪滴再融入彗星拖尾，告别正常速度下的底座闪消感；停下恢复时按轨迹**顺/逆时针弧线方向**顺应手腕惯性旋正。
+- **原生图形设置面板、深度自定义与静止自动隐藏**：
+  - **双击托盘打开设置面板**：纯原生 Win32 DPI 自适应图形窗口，内置实时预览滑块与系统调色盘，所见即所得，无需手改 JSON（同时仍支持 `config.json` 实时热加载）。
+  - **4 种指针样式**：`skydive`（圆角无柄箭头）、`classic`（经典带柄锐角箭头）、`osu`（osu! 风格圆环准星）、`dot`（极简悬浮光点）。
   - **4 种拖尾风格**：`comet`（液态彗星流光）、`neon`（霓虹辉光丝带）、`beads`（osu! 光点尾迹）、`minimal`（极细轻盈丝线）。
-  - **自定义 HEX 配色**：支持 `preset: "custom"`，在 `config.json` 中自由配置 `customColor` / `customAccent` / `customTrailColor` 并实时热加载生效。
-  - **平滑静止自动隐藏（替代 AutoHideMouse）**：可选开启 2 / 5 / 10 秒（或自定义秒数）无操作平滑渐隐，一动鼠标微秒级渐显恢复，隐藏期间 0% CPU / 0% GPU。
+  - **自定义 HEX 配色**：在设置面板直接点击调色盘，或在 `config.json` 中自由配置 `customColor` / `customAccent` / `customTrailColor`。
+  - **平滑静止自动隐藏（替代 AutoHideMouse）**：可选开启 1 ~ 30 秒无操作平滑渐隐，一动鼠标微秒级渐显恢复，隐藏期间 0% CPU / 0% GPU。
 - **原生极致性能（针对低配显卡 / 核显深度优化）**：
   - 纯 **C++20 静态编译单文件（~436 KB）**，无 Electron、无 .NET GC 停顿、零第三方运行库依赖。
   - **低配显卡零积压渲染管线**：`FLIP_SEQUENTIAL` + `ClearView` 脏矩形局部清理 + `Present1` 局部合成 + 紧贴轨迹的**方向包围盒（OBB，斜向滑动减少 60%+ 无效像素着色）** + `SetMaximumFrameLatency(1)` 可等待帧背压，彻底消除低端显卡/核显“延迟后突然加速”和掉帧卡顿。
@@ -45,7 +46,7 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 1. 前往 [Releases](https://github.com/lyfiiu/FluidCursor/releases/latest) 下载 `FluidCursor-win64-portable.zip` 并解压到任意文件夹。
 2. 双击运行 `FluidCursor.exe`（无主窗口，启动后出现在右下角系统托盘）。
 3. 全局快捷键：**`Ctrl + Alt + M`** 一键暂停 / 恢复效果。
-4. 右键托盘图标可一键切换 4 套预设风格、开关点击波纹、开机自启，或点击 **「编辑参数配置 (config.json)」** 修改参数——保存后**自动热加载即时生效**。
+4. **双击右下角托盘图标**即可打开原生图形设置面板（拖动滑块和选色盘实时生效）；**右键托盘图标**可快速切换主题、指针/拖尾样式、自动隐藏与开机自启，也支持编辑 `config.json` 热加载生效。
 
 ### 系统要求
 
@@ -68,11 +69,12 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 | `arrowOpacity` | `0.94` | 静止指针不透明度（`0.20` ~ `1.0`） |
 | `morphStartSpeed` | `240.0` | 开始变形融入拖尾的速度阈值（逻辑 px/s，低于此值零尾迹） |
 | `morphFullSpeed` | `1050.0` | 完全融进拖尾的速度阈值（逻辑 px/s） |
-| `morphInMs` | `42.0` | 加速融入拖尾的过渡时间（毫秒） |
-| `morphOutMs` | `105.0` | 停下恢复指针的过渡时间（毫秒） |
+| `morphInMs` | `60.0` | 加速融入拖尾的过渡时间（毫秒） |
+| `morphOutMs` | `120.0` | 停下恢复指针的过渡时间（毫秒） |
 | `hideSystemArrow` | `true` | 是否接管并隐藏系统原生指针实现融合变形 |
 | `pauseInFullscreen` | `true` | 全屏游戏/视频自动暂停 |
 | `clickPulse` | `true` | 点击时微缩按压与柔和光环反馈 |
+| `followMoveDirection` | `true` | 鼠标移动时箭头实时旋转指向移动方向，停下后平滑回正 |
 | `directionalRecovery` | `true` | 根据轨迹顺/逆时针弧线方向启用惯性回正与非对称展翼动效 |
 | `glowStrength` | `0.18` | 柔光外晕强度（`0.0` ~ `1.0`） |
 | `autoHideDelaySec` | `0.0` | 静止自动隐藏延迟（秒，`0` 为关闭，如 `3.0` 表示无操作 3 秒平滑渐隐） |

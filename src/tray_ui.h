@@ -8,6 +8,7 @@
 namespace fc {
 
 enum TrayCmd : UINT {
+    CMD_OPEN_SETTINGS      = 1000,
     CMD_TOGGLE_ENABLE      = 1001,
 
     CMD_PRESET_MIST        = 1010,
@@ -35,6 +36,7 @@ enum TrayCmd : UINT {
     CMD_TOGGLE_CLICK_PULSE = 1021,
     CMD_TOGGLE_FULLSCREEN  = 1022,
     CMD_TOGGLE_DIR_RECOVER = 1023,
+    CMD_TOGGLE_FOLLOW_DIR  = 1024,
 
     CMD_OPEN_CONFIG        = 1030,
     CMD_TOGGLE_AUTOSTART   = 1031,
@@ -54,6 +56,7 @@ public:
     void Shutdown();
 
     void UpdateTooltip(bool enabled, ThemePreset preset);
+    HICON Icon() const { return icon_; }
     void ShowContextMenu(
         HWND hostHwnd,
         bool enabled,

@@ -43,6 +43,7 @@ void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale, Cursor
     trailVis_ = 0.0f;
     renderAngle_ = kRestAngleRad;
     moveAngle_ = kRestAngleRad;
+    followWeight_ = 0.0f;
     curveSpinSmooth_ = 0.0f;
     latchedSpin_ = 0.0f;
     recoverySpinPulse_ = 0.0f;
@@ -294,12 +295,18 @@ MotionSnapshot MotionEngine::Step(
     if (smoothSpeedDip_ < 1.0f) smoothSpeedDip_ = 0.0f;
 
     // 3. Update movement direction vector & track signed CW (+) / CCW (-) curvature
+    // When followMoveDirection is enabled, track heading smoothly even at gentle speeds (>24 DIP/s)
+    // so the crisp arrow naturally steers into the direction of motion!
     float netDist = std::hypot(netDx, netDy);
-    if (netDist > 3.5f * dpiScale && smoothSpeedDip_ > cfg.morphStartSpeed * 0.45f) {
+    float minTrackDist = cfg.followMoveDirection ? (2.2f * dpiScale) : (3.5f * dpiScale);
+    float minTrackSpeed = cfg.followMoveDirection ? 24.0f : (cfg.morphStartSpeed * 0.45f);
+    if (netDist > minTrackDist && smoothSpeedDip_ > minTrackSpeed) {
         float prevMoveAng = moveAngle_;
         float dirX = netDx / netDist;
         float dirY = netDy / netDist;
-        float dirBlend = 1.0f - std::exp(-dt / 0.022f);
+        // Slightly calmer heading filter at low speed to reject 1-2px sensor jitter, agile at high speed
+        float dirTau = (smoothSpeedDip_ < 160.0f) ? 0.036f : 0.018f;
+        float dirBlend = 1.0f - std::exp(-dt / dirTau);
         moveDirX_ += (dirX - moveDirX_) * dirBlend;
         moveDirY_ += (dirY - moveDirY_) * dirBlend;
         float len = std::hypot(moveDirX_, moveDirY_);
@@ -402,8 +409,22 @@ MotionSnapshot MotionEngine::Step(
     float shapeEased = 1.0f - invT * invT * invT;
     float shapeBreathScale = 1.0f + 0.055f * std::sin(shapeEased * kPi) * (1.0f - morph_);
 
-    // 6. Winding-aware directional orientation recovery (distinct CW vs CCW settle!)
-    float orientBlend = SmoothStep(0.02f, 0.36f, morph_);
+    // 6. Real-time movement heading follow + CW/CCW winding-aware orientation recovery
+    if (cfg.followMoveDirection && currShape_ == CursorShape::Arrow) {
+        bool activelyMoving = (smoothSpeedDip_ > 30.0f) || (morph_ > 0.02f);
+        if (activelyMoving) {
+            followWeight_ += (1.0f - followWeight_) * (1.0f - std::exp(-dt / 0.032f));
+        } else if (idleSec > 0.16) {
+            // Brief 160ms dwell before smoothly rotating back to standard upper-left rest pose
+            followWeight_ *= std::exp(-dt / 0.105f);
+            if (followWeight_ < 0.002f) followWeight_ = 0.0f;
+        }
+    } else {
+        followWeight_ = 0.0f;
+    }
+
+    float morphOrientBlend = SmoothStep(0.02f, 0.36f, morph_);
+    float orientBlend = std::max(morphOrientBlend, followWeight_);
     float spinOvershootRad = (cfg.directionalRecovery && morph_ < 0.45f)
         ? (recoverySpinPulse_ * 0.24f * (1.0f - SmoothStep(0.0f, 0.45f, morph_)))
         : 0.0f;
@@ -414,8 +435,8 @@ MotionSnapshot MotionEngine::Step(
     // When blooming back from a curved swipe, continue flowing with CW/CCW wrist momentum
     // instead of abruptly reversing across the ~180 deg ambiguity boundary!
     if (cfg.directionalRecovery &&
-        targetMorph < morph_ &&
-        morph_ > 0.12f && morph_ < 0.85f &&
+        ((targetMorph < morph_ && morph_ > 0.12f && morph_ < 0.85f) ||
+         (cfg.followMoveDirection && followWeight_ > 0.05f && followWeight_ < 0.85f && idleSec > 0.16)) &&
         std::abs(latchedSpin_) > 0.22f &&
         std::abs(angleDelta) > 1.75f) {
         if (latchedSpin_ > 0.0f && angleDelta < 0.0f) {
@@ -424,10 +445,9 @@ MotionSnapshot MotionEngine::Step(
             angleDelta -= kTwoPi;
         }
     }
-    float angleTau = (morph_ > 0.05f) ? 0.018f : 0.045f;
+    float angleTau = (morph_ > 0.05f) ? 0.018f : ((followWeight_ > 0.25f) ? 0.028f : 0.052f);
     float angleAlpha = 1.0f - std::exp(-dt / angleTau);
     renderAngle_ += angleDelta * angleAlpha;
-    // Normalize renderAngle_ into [-pi, pi]
     renderAngle_ = WrapAngleDelta(renderAngle_, 0.0f);
 
     // 7. Smooth Auto-Hide Idle Cursor fade (0% CPU while waiting and while hidden!)
@@ -581,7 +601,7 @@ MotionSnapshot MotionEngine::Step(
     snap.trailMaxY = tMaxY;
     snap.nextAutoHideWakeSec = nextAutoHideWakeSec;
 
-    bool angleSettled = std::abs(WrapAngleDelta(kRestAngleRad, renderAngle_)) < 0.004f;
+    bool angleSettled = std::abs(WrapAngleDelta(kRestAngleRad, renderAngle_)) < 0.004f && (followWeight_ < 0.003f);
     bool spinSettled = (std::abs(recoverySpinPulse_) < 0.01f && std::abs(latchedSpin_) < 0.015f);
     bool shapeSettled = (shapeBlendRaw_ >= 1.0f);
     bool trailEmpty = snap.trail.empty();

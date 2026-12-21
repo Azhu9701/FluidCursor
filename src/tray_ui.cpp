@@ -147,7 +147,7 @@ bool TrayUI::Initialize(HWND hostHwnd) {
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAY_ICON;
     nid_.hIcon = icon_;
-    wcsncpy_s(nid_.szTip, L"FluidCursor - 动态变形鼠标拖尾 (Ctrl+Alt+M)", _TRUNCATE);
+    wcsncpy_s(nid_.szTip, L"FluidCursor - 双击打开设置 / 右键快捷菜单 (Ctrl+Alt+M)", _TRUNCATE);
 
     added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
     return added_;
@@ -182,6 +182,8 @@ void TrayUI::ShowContextMenu(
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, L"打开设置面板...");
+    SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS, FALSE);
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0),
                 CMD_TOGGLE_ENABLE, L"启用动态变形拖尾\tCtrl+Alt+M");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -241,6 +243,8 @@ void TrayUI::ShowContextMenu(
 
     AppendMenuW(menu, MF_STRING | (cfg.hideSystemArrow ? MF_CHECKED : 0),
                 CMD_TOGGLE_HIDE_ARROW, L"移动时隐藏原生指针（融合变形）");
+    AppendMenuW(menu, MF_STRING | (cfg.followMoveDirection ? MF_CHECKED : 0),
+                CMD_TOGGLE_FOLLOW_DIR, L"移动时箭头指向移动方向");
     AppendMenuW(menu, MF_STRING | (cfg.directionalRecovery ? MF_CHECKED : 0),
                 CMD_TOGGLE_DIR_RECOVER, L"顺逆时针惯性回正动画");
     AppendMenuW(menu, MF_STRING | (cfg.clickPulse ? MF_CHECKED : 0),

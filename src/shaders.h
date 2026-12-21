@@ -111,7 +111,9 @@ inline constexpr const char* kFluidCursorHLSL_Part2 = R"HLSL(
 // Individual analytical 2D SDF shapes (all in screen-relative coords rel = pix - head)
 // -------------------------------------------------------------------------
 
-// 0a: OpenAI Skydive inspired rounded stemless dart (with CW/CCW asymmetric bloom flourish)
+// 0a: OpenAI Skydive inspired rounded stemless dart
+// Centroid/bevel-anchored morph: both tip and base converge smoothly toward the diagonal visual
+// centroid (-0.40*L) before gliding into the comet head, eliminating abrupt base pop at normal speed!
 float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, float curveSpin)
 {
     float ca = cos(angle);
@@ -120,20 +122,23 @@ float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, 
     float2 side = float2(-sa, ca);
     float2 pLocal = float2(dot(rel, fwd), dot(rel, side));
 
-    float mWing   = smoothstep(0.00, 0.62, morph);
-    float mLen    = smoothstep(0.14, 0.88, morph);
-    float mCorner = smoothstep(0.24, 0.88, morph);
+    float mWing   = smoothstep(0.06, 0.80, morph);
+    float mLen    = smoothstep(0.08, 0.88, morph);
+    float mCorner = smoothstep(0.18, 0.88, morph);
+    float mMerge  = smoothstep(0.32, 0.96, morph);
 
     float baseTipR = L * 0.100;
     float baseW    = L * 0.435;
 
     float midPulse = sin(saturate(morph) * PI);
-    float targetHeadR = rHead * (1.0 - 0.14 * midPulse);
+    float targetHeadR = rHead * (1.0 - 0.12 * midPulse);
     float rCorner = lerp(baseTipR, targetHeadR, mCorner);
 
-    float ax = lerp(-baseTipR, 0.0, mCorner);
-    float backX = lerp(-(L - baseTipR), 0.0, mLen);
-    float halfW = lerp(max(baseW - baseTipR, 0.5), 0.0, pow(mWing, 0.75));
+    // Visual centroid sits along the diagonal bevel (~40% behind tip), gliding to (0,0) as trail takes over
+    float pivotX = lerp(-L * 0.40, 0.0, mMerge);
+    float ax     = lerp(-baseTipR, pivotX, mLen);
+    float backX  = lerp(-(L - baseTipR), pivotX, mLen);
+    float halfW  = lerp(max(baseW - baseTipR, 0.5), 0.0, pow(mWing, 0.85));
 
     // Distinct CW/CCW outer-wing lead during mid-bloom (strictly 0 when resting at morph = 0!)
     float asym = clamp(curveSpin, -1.0, 1.0) * midPulse * 0.18;
@@ -159,10 +164,10 @@ float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, 
         dTri = lerp(dSeg, triRaw, wBlend);
     }
 
-    float notchFade = 1.0 - smoothstep(0.0, 0.36, morph);
+    float notchFade = 1.0 - smoothstep(0.05, 0.52, morph);
     if (notchFade > 0.001)
     {
-        float notchPush = (1.0 - notchFade) * L * 0.75;
+        float notchPush = (1.0 - notchFade) * L * 0.72;
         float2 notchCenter = float2(-(L * 1.18 + notchPush), 0.0);
         float notchR = L * 0.39;
         float dNotch = length(pLocal - notchCenter) - notchR;
@@ -173,7 +178,7 @@ float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, 
     return dTri;
 }
 
-// 0b: Classic modern pointed arrow with refined short stem
+// 0b: Classic modern pointed arrow with refined short stem (centroid-anchored melt)
 float sdClassicArrow(float2 rel, float L, float rHead, float angle, float morph, float curveSpin)
 {
     float ca = cos(angle);
@@ -182,21 +187,23 @@ float sdClassicArrow(float2 rel, float L, float rHead, float angle, float morph,
     float2 side = float2(-sa, ca);
     float2 pLocal = float2(dot(rel, fwd), dot(rel, side));
 
-    float mWing   = smoothstep(0.00, 0.58, morph);
-    float mLen    = smoothstep(0.12, 0.86, morph);
-    float mCorner = smoothstep(0.22, 0.86, morph);
+    float mWing   = smoothstep(0.06, 0.78, morph);
+    float mLen    = smoothstep(0.08, 0.88, morph);
+    float mCorner = smoothstep(0.18, 0.88, morph);
+    float mMerge  = smoothstep(0.32, 0.96, morph);
 
     float baseTipR = L * 0.055;
     float headLen  = L * 0.82;
     float baseW    = L * 0.385;
 
     float midPulse = sin(saturate(morph) * PI);
-    float targetHeadR = rHead * (1.0 - 0.14 * midPulse);
+    float targetHeadR = rHead * (1.0 - 0.12 * midPulse);
     float rCorner = lerp(baseTipR, targetHeadR, mCorner);
 
-    float ax = lerp(-baseTipR, 0.0, mCorner);
-    float backX = lerp(-(headLen - baseTipR), 0.0, mLen);
-    float halfW = lerp(max(baseW - baseTipR, 0.5), 0.0, pow(mWing, 0.78));
+    float pivotX = lerp(-L * 0.38, 0.0, mMerge);
+    float ax     = lerp(-baseTipR, pivotX, mLen);
+    float backX  = lerp(-(headLen - baseTipR), pivotX, mLen);
+    float halfW  = lerp(max(baseW - baseTipR, 0.5), 0.0, pow(mWing, 0.85));
     float asym = clamp(curveSpin, -1.0, 1.0) * midPulse * 0.15;
 
     float dSeg = sdSegment(pLocal, float2(ax, 0.0), float2(backX, 0.0)) - rCorner;
@@ -210,8 +217,8 @@ float sdClassicArrow(float2 rel, float L, float rHead, float angle, float morph,
         dTri = lerp(dSeg, triRaw, smoothstep(0.15, 1.0, halfW));
     }
 
-    // Crisp classic short stem extending behind the head, retracting swiftly on morph
-    float stemVis = 1.0 - smoothstep(0.0, 0.42, morph);
+    // Crisp classic short stem retracting organically into the centroid body
+    float stemVis = 1.0 - smoothstep(0.04, 0.54, morph);
     if (stemVis > 0.01)
     {
         float stemEnd = lerp(backX, -(L * 1.12), stemVis);
@@ -538,10 +545,10 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float glowRadius = max(3.6 * dpi, rHead * glowScale);
 
     float headInset = (showCursor > 0.5)
-        ? (1.0 - smoothstep(0.10, 0.65, morph)) * (cursorSize * 0.38) * arrowFactor
+        ? (1.0 - smoothstep(0.24, 0.86, morph)) * (cursorSize * 0.40) * arrowFactor
         : 0.0;
     float headRadScale = (showCursor > 0.5)
-        ? lerp(0.55, 1.0, smoothstep(0.08, 0.58, morph))
+        ? lerp(0.58, 1.0, smoothstep(0.10, 0.65, morph))
         : 1.0;
 
     bool inTrailBox = (trailCount >= 2) &&

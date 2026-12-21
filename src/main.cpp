@@ -2,7 +2,10 @@
 #include "cursor_guard.h"
 #include "motion_engine.h"
 #include "d3d_renderer.h"
+#include "settings_ui.h"
 #include "tray_ui.h"
+
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='amd64' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -63,7 +66,7 @@ public:
         return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
     }
 
-    int Run(HINSTANCE hInstance, const std::wstring& previewOutPath, const std::wstring& shapesOutPath) {
+    int Run(HINSTANCE hInstance, const std::wstring& previewOutPath, const std::wstring& shapesOutPath, bool openSettingsOnStart) {
         hInstance_ = hInstance;
         std::wstring cfgPath = GetExeDirectory() + L"\\config.json";
         configMgr_ = std::make_unique<ConfigManager>(cfgPath);
@@ -84,10 +87,15 @@ public:
             return ok ? 0 : 3;
         }
 
-        // Single-instance check
+        // Single-instance check (if already running and --settings passed, focus existing settings!)
         HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\FluidCursor_SingleInstance_Mutex");
         if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
             if (mutex) CloseHandle(mutex);
+            if (openSettingsOnStart) {
+                if (HWND existing = FindWindowW(L"FluidCursorHostWindowClass", nullptr)) {
+                    PostMessageW(existing, WM_COMMAND, CMD_OPEN_SETTINGS, 0);
+                }
+            }
             return 0;
         }
 
@@ -134,12 +142,21 @@ public:
         running_.store(true, std::memory_order_release);
         renderThread_ = std::thread(&AppController::RenderThreadMain, this);
 
-        // Pure non-blocking Win32 UI message loop
+        if (openSettingsOnStart) {
+            OpenSettingsWindow();
+        }
+
+        // Pure non-blocking Win32 UI message loop (with dialog keyboard navigation for SettingsUI)
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (settingsUI_.IsOpen() && IsDialogMessageW(settingsUI_.Handle(), &msg)) {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        settingsUI_.Close();
 
         // Graceful shutdown: stop render thread FIRST so all DirectComposition targets detach
         // cleanly before main thread destroys overlay HWNDs.
@@ -291,6 +308,78 @@ private:
         }
     }
 
+    void SyncSettingsWindow() {
+        if (!settingsUI_.IsOpen()) return;
+        AppConfig cfgCopy;
+        {
+            std::lock_guard<std::mutex> lk(configMutex_);
+            cfgCopy = configMgr_->Get();
+        }
+        settingsUI_.SyncFromState(
+            userEnabled_.load(std::memory_order_acquire),
+            cfgCopy,
+            TrayUI::IsAutoStartEnabled());
+    }
+
+    void OpenSettingsWindow() {
+        AppConfig cfgCopy;
+        {
+            std::lock_guard<std::mutex> lk(configMutex_);
+            cfgCopy = configMgr_->Get();
+        }
+
+        SettingsCallbacks cb{};
+        cb.onConfigChanged = [this](const AppConfig& nextCfg, bool saveToDisk) {
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->UpdateConfig(nextCfg, saveToDisk);
+            }
+            tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), nextCfg.preset);
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+        };
+        cb.onEnabledChanged = [this](bool nextEnabled) {
+            userEnabled_.store(nextEnabled, std::memory_order_release);
+            ThemePreset preset = ThemePreset::Mist;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                preset = configMgr_->Get().preset;
+            }
+            tray_.UpdateTooltip(nextEnabled, preset);
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+        };
+        cb.onResetDefaults = [this]() {
+            AppConfig fresh;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->ResetToDefaults();
+                fresh = configMgr_->Get();
+            }
+            tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), fresh.preset);
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            SyncSettingsWindow();
+        };
+        cb.onOpenConfigFile = [this]() {
+            HandleCommand(CMD_OPEN_CONFIG);
+        };
+        cb.onRestoreCursors = []() {
+            CursorGuard::EmergencyRestoreSystemCursors();
+        };
+        cb.onAutoStartChanged = [](bool en) {
+            TrayUI::SetAutoStartEnabled(en);
+        };
+
+        settingsUI_.ShowOrFocus(
+            hInstance_,
+            tray_.Icon(),
+            userEnabled_.load(std::memory_order_acquire),
+            cfgCopy,
+            TrayUI::IsAutoStartEnabled(),
+            cb);
+    }
+
     void HandleCommand(UINT cmd) {
         // Never hold configMutex_ across Shell/Tray/Registry/SystemParametersInfo calls!
         bool needTooltipUpdate = false;
@@ -300,6 +389,10 @@ private:
         bool enabledForTip = userEnabled_.load(std::memory_order_acquire);
 
         switch (cmd) {
+        case CMD_OPEN_SETTINGS:
+            OpenSettingsWindow();
+            return;
+
         case CMD_TOGGLE_ENABLE: {
             enabledForTip = !enabledForTip;
             userEnabled_.store(enabledForTip, std::memory_order_release);
@@ -398,6 +491,15 @@ private:
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
+        case CMD_TOGGLE_FOLLOW_DIR:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().followMoveDirection = !configMgr_->Get().followMoveDirection;
+                configMgr_->Save();
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
         case CMD_TOGGLE_CLICK_PULSE:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
@@ -440,6 +542,7 @@ private:
         if (needTooltipUpdate) {
             tray_.UpdateTooltip(enabledForTip, presetForTip);
         }
+        SyncSettingsWindow();
         if (openConfigFile && !cfgPathCopy.empty()) {
             ShellExecuteW(nullptr, L"open", cfgPathCopy.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
@@ -471,7 +574,9 @@ private:
             return 0;
 
         case WM_TRAY_ICON:
-            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU || lParam == WM_LBUTTONUP) {
+            if (lParam == WM_LBUTTONDBLCLK) {
+                OpenSettingsWindow();
+            } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
                 AppConfig cfgCopy;
                 {
                     std::lock_guard<std::mutex> lk(configMutex_);
@@ -499,6 +604,7 @@ private:
                 preset = configMgr_->Get().preset;
             }
             tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), preset);
+            SyncSettingsWindow();
             return 0;
         }
 
@@ -830,6 +936,7 @@ private:
 
     std::unique_ptr<ConfigManager> configMgr_;
     TrayUI tray_;
+    SettingsUI settingsUI_;
 
     std::mutex configMutex_;
     std::mutex inputMutex_;
@@ -878,16 +985,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     std::wstring previewPath;
     std::wstring shapesPath;
     DWORD guardianParentPid = 0;
+    bool openSettingsOnStart = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
-        for (int i = 1; i + 1 < argc; ++i) {
-            if (wcscmp(argv[i], L"--render-preview") == 0) {
-                previewPath = argv[i + 1];
-            } else if (wcscmp(argv[i], L"--render-shapes") == 0) {
-                shapesPath = argv[i + 1];
-            } else if (wcscmp(argv[i], L"--cursor-guardian") == 0) {
-                guardianParentPid = static_cast<DWORD>(wcstoul(argv[i + 1], nullptr, 10));
+        for (int i = 1; i < argc; ++i) {
+            if (wcscmp(argv[i], L"--settings") == 0) {
+                openSettingsOnStart = true;
+            } else if (i + 1 < argc && wcscmp(argv[i], L"--render-preview") == 0) {
+                previewPath = argv[++i];
+            } else if (i + 1 < argc && wcscmp(argv[i], L"--render-shapes") == 0) {
+                shapesPath = argv[++i];
+            } else if (i + 1 < argc && wcscmp(argv[i], L"--cursor-guardian") == 0) {
+                guardianParentPid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
             }
         }
         LocalFree(argv);
@@ -905,7 +1015,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     AppController app;
-    int exitCode = app.Run(hInstance, previewPath, shapesPath);
+    int exitCode = app.Run(hInstance, previewPath, shapesPath, openSettingsOnStart);
 
     CoUninitialize();
     return exitCode;
