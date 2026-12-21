@@ -15,7 +15,7 @@
   "pauseInFullscreen": true,
   "clickPulse": true,
   "directionalRecovery": true,
-  "followMoveDirection": true,
+  "followMoveDirection": false,
   "glowStrength": 0.18,
   "autoHideDelaySec": 0.00,
   "maxTrailNodes": 28,

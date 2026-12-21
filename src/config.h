@@ -68,7 +68,7 @@ struct AppConfig {
     bool pauseInFullscreen = true;
     bool clickPulse = true;
     bool directionalRecovery = true;  // CW/CCW curvature-aware bloom & angular settle
-    bool followMoveDirection = true;  // Rotate arrow smoothly to point along movement direction
+    bool followMoveDirection = false; // Rotate arrow smoothly to point along movement direction (opt-in)
     float glowStrength = 0.18f;
     float autoHideDelaySec = 0.0f;    // 0 = disabled; >0 = smoothly fade out cursor after N idle seconds
     int maxTrailNodes = 28;           // 12..48 spline nodes (28 balances silky curve & low-end GPU speed)
