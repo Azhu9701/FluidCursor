@@ -30,6 +30,8 @@ jobs:
           Copy-Item build\FluidCursor.exe dist\FluidCursor\
           Copy-Item config.json dist\FluidCursor\
           Copy-Item restore_cursor.ps1 dist\FluidCursor\
+          Copy-Item install_uiaccess.ps1 dist\FluidCursor\
+          Copy-Item uninstall_uiaccess.ps1 dist\FluidCursor\
           Copy-Item README.md dist\FluidCursor\
           Copy-Item LICENSE dist\FluidCursor\
           Compress-Archive -Path dist\FluidCursor\* -DestinationPath dist\FluidCursor-win64-portable.zip -Force

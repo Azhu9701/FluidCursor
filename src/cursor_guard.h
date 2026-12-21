@@ -28,6 +28,7 @@ enum class CursorControlMode {
 struct CursorGuardState {
     CursorControlMode mode = CursorControlMode::Suspended;
     CursorShape shape = CursorShape::Arrow;
+    bool requestTopmostRefresh = false;
 };
 
 class CursorGuard {
@@ -62,7 +63,7 @@ private:
     bool IsBusyWaitCursor(HCURSOR hCur) const;
     bool IsFullscreenAppActive() const;
     bool IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
-    bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows);
+    bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost);
 
     using GetWindowBandFn = BOOL(WINAPI*)(HWND, PDWORD);
 
@@ -82,12 +83,14 @@ private:
     bool cachedZOrderOccluded_ = false;
     HWND cachedHit_ = nullptr;
     HWND cachedHitRoot_ = nullptr;
+    HWND lastLiftAttemptHwnd_ = nullptr;
     bool cachedHitHighBand_ = false;
     ULONGLONG lastZOrderPollMs_ = 0;
     ULONGLONG lastOcclusionChangeMs_ = 0;
     ULONGLONG lastFullscreenCheckMs_ = 0;
     ULONGLONG lastEmergencyRestoreMs_ = 0;
     ULONGLONG lastRestoreAttemptMs_ = 0;
+    ULONGLONG lastLiftAttemptMs_ = 0;
     bool cachedFullscreen_ = false;
 };
 

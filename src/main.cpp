@@ -315,11 +315,13 @@ private:
         case CMD_PRESET_MIST:
         case CMD_PRESET_SKYDIVE:
         case CMD_PRESET_OBSIDIAN:
-        case CMD_PRESET_PURE: {
+        case CMD_PRESET_PURE:
+        case CMD_PRESET_CUSTOM: {
             ThemePreset nextPreset = ThemePreset::Mist;
             if (cmd == CMD_PRESET_SKYDIVE) nextPreset = ThemePreset::Skydive;
             else if (cmd == CMD_PRESET_OBSIDIAN) nextPreset = ThemePreset::Obsidian;
             else if (cmd == CMD_PRESET_PURE) nextPreset = ThemePreset::Pure;
+            else if (cmd == CMD_PRESET_CUSTOM) nextPreset = ThemePreset::Custom;
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->SetPreset(nextPreset);
@@ -330,10 +332,67 @@ private:
             SetEvent(wakeEvent_);
             break;
         }
+        case CMD_STYLE_SKYDIVE:
+        case CMD_STYLE_CLASSIC:
+        case CMD_STYLE_OSU:
+        case CMD_STYLE_DOT: {
+            CursorStyle nextStyle = CursorStyle::Skydive;
+            if (cmd == CMD_STYLE_CLASSIC) nextStyle = CursorStyle::Classic;
+            else if (cmd == CMD_STYLE_OSU) nextStyle = CursorStyle::Osu;
+            else if (cmd == CMD_STYLE_DOT) nextStyle = CursorStyle::Dot;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->SetCursorStyle(nextStyle);
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        }
+        case CMD_TRAIL_COMET:
+        case CMD_TRAIL_NEON:
+        case CMD_TRAIL_BEADS:
+        case CMD_TRAIL_MINIMAL: {
+            TrailStyle nextTrail = TrailStyle::Comet;
+            if (cmd == CMD_TRAIL_NEON) nextTrail = TrailStyle::Neon;
+            else if (cmd == CMD_TRAIL_BEADS) nextTrail = TrailStyle::Beads;
+            else if (cmd == CMD_TRAIL_MINIMAL) nextTrail = TrailStyle::Minimal;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->SetTrailStyle(nextTrail);
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        }
+        case CMD_AUTOHIDE_OFF:
+        case CMD_AUTOHIDE_2S:
+        case CMD_AUTOHIDE_5S:
+        case CMD_AUTOHIDE_10S: {
+            float delaySec = 0.0f;
+            if (cmd == CMD_AUTOHIDE_2S) delaySec = 2.0f;
+            else if (cmd == CMD_AUTOHIDE_5S) delaySec = 5.0f;
+            else if (cmd == CMD_AUTOHIDE_10S) delaySec = 10.0f;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->SetAutoHideDelaySec(delaySec);
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        }
         case CMD_TOGGLE_HIDE_ARROW:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->Mutable().hideSystemArrow = !configMgr_->Get().hideSystemArrow;
+                configMgr_->Save();
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_DIR_RECOVER:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().directionalRecovery = !configMgr_->Get().directionalRecovery;
                 configMgr_->Save();
             }
             configDirty_.store(true, std::memory_order_release);
@@ -646,6 +705,10 @@ private:
             const bool visible = (guard.mode != CursorControlMode::Suspended);
             const bool showCursorShape = (guard.mode == CursorControlMode::CustomCursorAndTrail);
 
+            if (guard.requestTopmostRefresh) {
+                PostMessageW(hostHwnd_, WM_APP_REFRESH_TOPMOST, 0, 0);
+            }
+
             const bool prevVisible = (prevMode != CursorControlMode::Suspended);
             if (guard.mode != prevMode || guard.shape != prevShape) {
                 prevMode = guard.mode;
@@ -671,8 +734,9 @@ private:
                 }
                 if (needFinalStaticFrame) {
                     MotionSnapshot emptySnap{};
-                    renderer.RenderFrame(emptySnap, activeCfg, false, false);
-                    needFinalStaticFrame = false;
+                    if (renderer.RenderFrame(emptySnap, activeCfg, false, false, true)) {
+                        needFinalStaticFrame = false;
+                    }
                 }
 
                 if (!desktopAccessible) {
@@ -714,29 +778,37 @@ private:
             MotionSnapshot snap = motion.Step(nowSec, dpiScale, activeCfg, showCursorShape, guard.shape);
 
             if (!snap.isIdle || needFinalStaticFrame) {
-                renderer.RenderFrame(snap, activeCfg, showCursorShape, true);
-                needFinalStaticFrame = false;
+                const bool mustSubmit = snap.isIdle || needFinalStaticFrame || (snap.masterOpacity <= 0.002f);
+                bool submitted = renderer.RenderFrame(snap, activeCfg, showCursorShape, true, mustSubmit);
+                if (submitted) {
+                    needFinalStaticFrame = false;
+                }
 
                 if (!snap.isIdle) {
-                    // Pace smoothly to the active monitor's exact native refresh rate (e.g. 160Hz / 240Hz / 60Hz)
-                    // using a strictly bounded high-resolution waitable timer — NEVER stalls in WaitForVBlank / DwmFlush!
-                    const double intervalSec = 1.0 / static_cast<double>(std::max(renderer.GetRefreshHzAt(curPt), 30.0f));
-                    double nowAfter = NowSec();
-                    if (nextFrameDeadlineSec < nowAfter - intervalSec) {
-                        nextFrameDeadlineSec = nowAfter + intervalSec;
+                    // Pace smoothly to the active monitor's native refresh rate using a bounded high-res timer.
+                    // If low-end GPU backpressure skipped this tick, pause briefly (2ms) so next tick gets freshest mouse pos!
+                    if (!submitted) {
+                        WaitBoundedSec(frameTimer, 0.002);
+                        nextFrameDeadlineSec = NowSec();
                     } else {
-                        nextFrameDeadlineSec += intervalSec;
-                    }
-                    double remainSec = nextFrameDeadlineSec - nowAfter;
-                    if (remainSec > 0.0004) {
-                        WaitBoundedSec(frameTimer, remainSec);
+                        const double intervalSec = 1.0 / static_cast<double>(std::max(renderer.GetRefreshHzAt(curPt), 30.0f));
+                        double nowAfter = NowSec();
+                        if (nextFrameDeadlineSec < nowAfter - intervalSec) {
+                            nextFrameDeadlineSec = nowAfter + intervalSec;
+                        } else {
+                            nextFrameDeadlineSec += intervalSec;
+                        }
+                        double remainSec = nextFrameDeadlineSec - nowAfter;
+                        if (remainSec > 0.0004) {
+                            WaitBoundedSec(frameTimer, remainSec);
+                        }
                     }
                 } else {
                     nextFrameDeadlineSec = NowSec();
                 }
             } else {
                 // Zero-CPU / Zero-GPU idle sleep: wake instantly on Raw Input movement,
-                // or check periodically (45ms) for hover cursor shape / window changes.
+                // or check periodically (45ms) for hover cursor shape, window changes, or auto-hide fade trigger.
                 HANDLE waitHandles[2] = { stopEvent_, wakeEvent_ };
                 WaitForMultipleObjects(2, waitHandles, FALSE, 45);
                 nextFrameDeadlineSec = NowSec();

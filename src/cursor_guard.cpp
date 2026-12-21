@@ -108,7 +108,6 @@ bool IsHighBandClassName(const wchar_t* cls) {
         L"TaskListThumbnailWnd",
         L"MultitaskingViewFrame",
         L"ForegroundStaging",
-        L"#32768",
         // Windows native & third-party IME candidate/toolbar windows
         L"CiceroUIWndFrame",
         L"MSCTFIME UI",
@@ -500,7 +499,10 @@ bool CursorGuard::IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd, DWORD 
 
 bool CursorGuard::IsPointOccludedAboveOverlays(
     POINT pt,
-    const std::vector<HWND>& overlayWindows) {
+    const std::vector<HWND>& overlayWindows,
+    bool& outRequestTopmost) {
+
+    outRequestTopmost = false;
 
     if (!selfBandQueried_ && !overlayWindows.empty() && getWindowBand_) {
         DWORD queried = 0;
@@ -515,7 +517,6 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
         HWND hitRoot = GetAncestor(hit, GA_ROOT);
         if (!hitRoot) hitRoot = hit;
         if (!IsOwnOverlay(hitRoot, overlayWindows)) {
-            // If the target app/installer window is currently hung, yield cleanly to native cursor
             if (IsHungAppWindow(hitRoot)) {
                 return true;
             }
@@ -523,8 +524,6 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
                 cachedHit_ = hit;
                 cachedHitRoot_ = hitRoot;
                 cachedHitHighBand_ = IsHighBandOrElevatedWindow(hit, hitRoot, selfOverlayBand_);
-                // Invalidate Z-order cache immediately when crossing into a new window so occlusion
-                // is detected with 0ms lag instead of waiting up to 40ms!
                 lastZOrderPollMs_ = 0;
             }
             if (cachedHitHighBand_) {
@@ -563,13 +562,24 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
         LONG_PTR exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TRANSPARENT) && (exStyle & WS_EX_LAYERED)) continue;
 
-        // Check cached Win32 rect BEFORE calling DwmGetWindowAttribute to avoid 256 DWM IPC calls!
         RECT wr{};
         if (!GetWindowRect(w, &wr)) continue;
         if (wr.right - wr.left <= 2 || wr.bottom - wr.top <= 2) continue;
         if (!PtInRect(&wr, pt)) continue;
 
         if (IsWindowCloaked(w)) continue;
+
+        // If this occluding window is a normal same-band window (e.g. classic Win32 #32768 context menu
+        // or a newly spawned non-elevated topmost popup), gently ask mainThread once to lift our overlay
+        // above it so FluidCursor stays seamlessly visible over standard desktop context menus!
+        if (!IsHighBandOrElevatedWindow(w, w, selfOverlayBand_)) {
+            if (w != lastLiftAttemptHwnd_ || (nowMs - lastLiftAttemptMs_ >= 600)) {
+                lastLiftAttemptHwnd_ = w;
+                lastLiftAttemptMs_ = nowMs;
+                outRequestTopmost = true;
+                lastZOrderPollMs_ = 0; // re-check promptly next frame to confirm lift succeeded
+            }
+        }
 
         cachedZOrderOccluded_ = true;
         return true;
@@ -624,7 +634,9 @@ CursorGuardState CursorGuard::Update(
         return result;
     }
 
-    bool rawOccluded = IsPointOccludedAboveOverlays(cursorPt, overlayWindows);
+    bool requestTopmost = false;
+    bool rawOccluded = IsPointOccludedAboveOverlays(cursorPt, overlayWindows, requestTopmost);
+    result.requestTopmostRefresh = requestTopmost;
     if (rawOccluded != occludedState_) {
         if (rawOccluded || (nowMs - lastOcclusionChangeMs_ >= 50)) {
             occludedState_ = rawOccluded;

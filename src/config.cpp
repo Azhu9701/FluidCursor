@@ -24,6 +24,38 @@ std::string ToLower(std::string s) {
     return s;
 }
 
+int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool ParseHexRGB(const std::string& raw, float& r, float& g, float& b) {
+    std::string s = Trim(raw);
+    if (!s.empty() && s[0] == '#') s.erase(s.begin());
+    if (s.size() == 3) {
+        int h0 = HexVal(s[0]), h1 = HexVal(s[1]), h2 = HexVal(s[2]);
+        if (h0 < 0 || h1 < 0 || h2 < 0) return false;
+        r = static_cast<float>(h0 * 17) / 255.0f;
+        g = static_cast<float>(h1 * 17) / 255.0f;
+        b = static_cast<float>(h2 * 17) / 255.0f;
+        return true;
+    }
+    if (s.size() == 6 || s.size() == 8) {
+        int d[6];
+        for (int i = 0; i < 6; ++i) {
+            d[i] = HexVal(s[static_cast<size_t>(i)]);
+            if (d[i] < 0) return false;
+        }
+        r = static_cast<float>((d[0] << 4) | d[1]) / 255.0f;
+        g = static_cast<float>((d[2] << 4) | d[3]) / 255.0f;
+        b = static_cast<float>((d[4] << 4) | d[5]) / 255.0f;
+        return true;
+    }
+    return false;
+}
+
 bool ExtractJsonString(const std::string& json, const std::string& key, std::string& out) {
     std::string pat = "\"" + key + "\"";
     size_t pos = json.find(pat);
@@ -59,6 +91,13 @@ bool ExtractJsonFloat(const std::string& json, const std::string& key, float& ou
     } catch (...) {
         return false;
     }
+}
+
+bool ExtractJsonInt(const std::string& json, const std::string& key, int& out) {
+    float f = 0.0f;
+    if (!ExtractJsonFloat(json, key, f)) return false;
+    out = static_cast<int>(std::lround(f));
+    return true;
 }
 
 bool ExtractJsonBool(const std::string& json, const std::string& key, bool& out) {
@@ -97,6 +136,7 @@ const wchar_t* PresetDisplayName(ThemePreset preset) {
     case ThemePreset::Skydive:  return L"Skydive 冰蓝清透";
     case ThemePreset::Obsidian: return L"墨曜暗灰 (高对比)";
     case ThemePreset::Pure:     return L"极轻幽影 (深色专注)";
+    case ThemePreset::Custom:   return L"自定义配色 (HEX)";
     }
     return L"极简雾白";
 }
@@ -107,6 +147,7 @@ std::string PresetKeyName(ThemePreset preset) {
     case ThemePreset::Skydive:  return "skydive";
     case ThemePreset::Obsidian: return "obsidian";
     case ThemePreset::Pure:     return "pure";
+    case ThemePreset::Custom:   return "custom";
     }
     return "mist";
 }
@@ -116,16 +157,70 @@ ThemePreset ParsePresetKey(const std::string& key) {
     if (k == "skydive") return ThemePreset::Skydive;
     if (k == "obsidian") return ThemePreset::Obsidian;
     if (k == "pure") return ThemePreset::Pure;
+    if (k == "custom") return ThemePreset::Custom;
     return ThemePreset::Mist;
+}
+
+const wchar_t* CursorStyleDisplayName(CursorStyle style) {
+    switch (style) {
+    case CursorStyle::Skydive: return L"Skydive 圆角无柄";
+    case CursorStyle::Classic: return L"经典带柄锐角";
+    case CursorStyle::Osu:     return L"osu! 圆环准星";
+    case CursorStyle::Dot:     return L"极简悬浮光点";
+    }
+    return L"Skydive 圆角无柄";
+}
+
+std::string CursorStyleKeyName(CursorStyle style) {
+    switch (style) {
+    case CursorStyle::Skydive: return "skydive";
+    case CursorStyle::Classic: return "classic";
+    case CursorStyle::Osu:     return "osu";
+    case CursorStyle::Dot:     return "dot";
+    }
+    return "skydive";
+}
+
+CursorStyle ParseCursorStyleKey(const std::string& key) {
+    std::string k = ToLower(Trim(key));
+    if (k == "classic") return CursorStyle::Classic;
+    if (k == "osu") return CursorStyle::Osu;
+    if (k == "dot") return CursorStyle::Dot;
+    return CursorStyle::Skydive;
+}
+
+const wchar_t* TrailStyleDisplayName(TrailStyle style) {
+    switch (style) {
+    case TrailStyle::Comet:   return L"液态彗星流光";
+    case TrailStyle::Neon:    return L"霓虹辉光丝带";
+    case TrailStyle::Beads:   return L"osu! 光点尾迹";
+    case TrailStyle::Minimal: return L"极细轻盈丝线";
+    }
+    return L"液态彗星流光";
+}
+
+std::string TrailStyleKeyName(TrailStyle style) {
+    switch (style) {
+    case TrailStyle::Comet:   return "comet";
+    case TrailStyle::Neon:    return "neon";
+    case TrailStyle::Beads:   return "beads";
+    case TrailStyle::Minimal: return "minimal";
+    }
+    return "comet";
+}
+
+TrailStyle ParseTrailStyleKey(const std::string& key) {
+    std::string k = ToLower(Trim(key));
+    if (k == "neon") return TrailStyle::Neon;
+    if (k == "beads" || k == "osu") return TrailStyle::Beads;
+    if (k == "minimal") return TrailStyle::Minimal;
+    return TrailStyle::Comet;
 }
 
 ThemeColors AppConfig::ResolveTheme() const {
     ThemeColors t{};
     switch (preset) {
     case ThemePreset::Mist:
-        // Matches the sleek translucent cool-mist trail in the reference video,
-        // tuned with balanced silver-mist midtone so it looks silky on dark screens
-        // AND clearly legible on pure white windows.
         t.arrowFill   = { 0.89f, 0.91f, 0.95f, arrowOpacity };
         t.arrowRim    = { 0.20f, 0.23f, 0.30f, 0.56f };
         t.arrowShadow = { 0.04f, 0.05f, 0.08f, 0.32f };
@@ -136,7 +231,6 @@ ThemeColors AppConfig::ResolveTheme() const {
         break;
 
     case ThemePreset::Skydive:
-        // OpenAI Skydive inspired luminous ice-blue aura around a clean alabaster/sky dart
         t.arrowFill   = { 0.95f, 0.98f, 1.00f, arrowOpacity };
         t.arrowRim    = { 0.28f, 0.64f, 0.98f, 0.82f };
         t.arrowShadow = { 0.18f, 0.56f, 0.98f, 0.42f };
@@ -147,7 +241,6 @@ ThemeColors AppConfig::ResolveTheme() const {
         break;
 
     case ThemePreset::Obsidian:
-        // Modern charcoal ink dart with silk-white edge (Apple/Skydive dark-core aesthetic)
         t.arrowFill   = { 0.13f, 0.14f, 0.18f, std::min(1.0f, arrowOpacity + 0.04f) };
         t.arrowRim    = { 0.96f, 0.97f, 1.00f, 0.90f };
         t.arrowShadow = { 0.02f, 0.03f, 0.06f, 0.34f };
@@ -158,7 +251,6 @@ ThemeColors AppConfig::ResolveTheme() const {
         break;
 
     case ThemePreset::Pure:
-        // Ultra-minimalist whisper-soft translucent mist closest to raw dark-screen recording
         t.arrowFill   = { 0.82f, 0.84f, 0.88f, std::min(arrowOpacity, 0.82f) };
         t.arrowRim    = { 0.98f, 0.99f, 1.00f, 0.28f };
         t.arrowShadow = { 0.02f, 0.03f, 0.05f, 0.22f };
@@ -167,25 +259,82 @@ ThemeColors AppConfig::ResolveTheme() const {
         t.trailAlphaScale = 0.62f;
         t.glowBoost = glowStrength * 0.45f;
         break;
+
+    case ThemePreset::Custom: {
+        float cr = 0.86f, cg = 0.89f, cb = 0.94f;
+        float ar = 0.49f, ag = 0.78f, ab = 1.00f;
+        ParseHexRGB(customColorHex, cr, cg, cb);
+        ParseHexRGB(customAccentHex, ar, ag, ab);
+
+        float tr = cr * 0.65f + ar * 0.35f;
+        float tg = cg * 0.65f + ag * 0.35f;
+        float tb = cb * 0.65f + ab * 0.35f;
+        if (!customTrailHex.empty()) {
+            ParseHexRGB(customTrailHex, tr, tg, tb);
+        }
+
+        // Auto-adapt contrast rim based on fill luminance so custom themes stay readable on dark & light windows
+        float fillLuma = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+        float rimR = ar, rimG = ag, rimB = ab, rimA = 0.80f;
+        if (fillLuma < 0.25f) {
+            rimR = std::max(ar, 0.85f);
+            rimG = std::max(ag, 0.85f);
+            rimB = std::max(ab, 0.85f);
+            rimA = 0.88f;
+        }
+
+        t.arrowFill   = { cr, cg, cb, arrowOpacity };
+        t.arrowRim    = { rimR, rimG, rimB, rimA };
+        t.arrowShadow = { ar * 0.45f, ag * 0.45f, ab * 0.45f, 0.38f };
+        t.trailCore   = { tr, tg, tb, 1.0f };
+        t.trailEdge   = { ar, ag, ab, 0.48f };
+        t.trailAlphaScale = 1.20f;
+        t.glowBoost = std::max(glowStrength, 0.35f);
+        break;
     }
+    }
+
+    // Apply trail style visual tuning cleanly on top of any theme
+    if (trailStyle == TrailStyle::Neon) {
+        t.glowBoost = std::clamp(t.glowBoost + 0.55f, 0.55f, 1.0f);
+        t.trailAlphaScale = std::min(t.trailAlphaScale * 1.18f, 1.6f);
+        t.trailEdge.a = std::max(t.trailEdge.a, 0.58f);
+    } else if (trailStyle == TrailStyle::Minimal) {
+        t.glowBoost *= 0.45f;
+        t.trailAlphaScale *= 0.85f;
+    }
+
     return t;
 }
 
 ConfigManager::ConfigManager(const std::wstring& path) : path_(path) {}
 
+void ConfigManager::TouchWriteTime() {
+    if (GetFileLastWriteTime(path_, lastWriteTime_)) {
+        hasWriteTime_ = true;
+    }
+}
+
 bool ConfigManager::Load() {
     std::ifstream ifs(path_);
     if (!ifs.is_open()) {
         Save();
+        TouchWriteTime();
         return false;
     }
     std::stringstream ss;
     ss << ifs.rdbuf();
     std::string content = ss.str();
 
-    std::string presetStr;
-    if (ExtractJsonString(content, "preset", presetStr)) {
-        config_.preset = ParsePresetKey(presetStr);
+    std::string sVal;
+    if (ExtractJsonString(content, "preset", sVal)) {
+        config_.preset = ParsePresetKey(sVal);
+    }
+    if (ExtractJsonString(content, "cursorStyle", sVal)) {
+        config_.cursorStyle = ParseCursorStyleKey(sVal);
+    }
+    if (ExtractJsonString(content, "trailStyle", sVal)) {
+        config_.trailStyle = ParseTrailStyleKey(sVal);
     }
     ExtractJsonFloat(content, "arrowSize", config_.arrowSize);
     ExtractJsonFloat(content, "trailWidth", config_.trailWidth);
@@ -199,25 +348,29 @@ bool ConfigManager::Load() {
     ExtractJsonBool(content, "hideSystemArrow", config_.hideSystemArrow);
     ExtractJsonBool(content, "pauseInFullscreen", config_.pauseInFullscreen);
     ExtractJsonBool(content, "clickPulse", config_.clickPulse);
+    ExtractJsonBool(content, "directionalRecovery", config_.directionalRecovery);
     ExtractJsonFloat(content, "glowStrength", config_.glowStrength);
+    ExtractJsonFloat(content, "autoHideDelaySec", config_.autoHideDelaySec);
+    ExtractJsonInt(content, "maxTrailNodes", config_.maxTrailNodes);
     ExtractJsonString(content, "customColor", config_.customColorHex);
     ExtractJsonString(content, "customAccent", config_.customAccentHex);
+    ExtractJsonString(content, "customTrailColor", config_.customTrailHex);
 
     // Clamp to sane bounds
-    config_.arrowSize       = std::clamp(config_.arrowSize, 12.0f, 56.0f);
-    config_.trailWidth      = std::clamp(config_.trailWidth, 3.0f, 32.0f);
-    config_.trailDurationMs = std::clamp(config_.trailDurationMs, 60.0f, 600.0f);
-    config_.trailOpacity    = std::clamp(config_.trailOpacity, 0.05f, 1.0f);
-    config_.arrowOpacity    = std::clamp(config_.arrowOpacity, 0.2f, 1.0f);
-    config_.morphStartSpeed = std::clamp(config_.morphStartSpeed, 40.0f, 1200.0f);
-    config_.morphFullSpeed  = std::clamp(config_.morphFullSpeed, config_.morphStartSpeed + 120.0f, 4000.0f);
-    config_.morphInMs       = std::clamp(config_.morphInMs, 15.0f, 300.0f);
-    config_.morphOutMs      = std::clamp(config_.morphOutMs, 30.0f, 500.0f);
-    config_.glowStrength    = std::clamp(config_.glowStrength, 0.0f, 1.0f);
+    config_.arrowSize        = std::clamp(config_.arrowSize, 12.0f, 56.0f);
+    config_.trailWidth       = std::clamp(config_.trailWidth, 3.0f, 32.0f);
+    config_.trailDurationMs  = std::clamp(config_.trailDurationMs, 60.0f, 600.0f);
+    config_.trailOpacity     = std::clamp(config_.trailOpacity, 0.05f, 1.0f);
+    config_.arrowOpacity     = std::clamp(config_.arrowOpacity, 0.2f, 1.0f);
+    config_.morphStartSpeed  = std::clamp(config_.morphStartSpeed, 40.0f, 1200.0f);
+    config_.morphFullSpeed   = std::clamp(config_.morphFullSpeed, config_.morphStartSpeed + 120.0f, 4000.0f);
+    config_.morphInMs        = std::clamp(config_.morphInMs, 15.0f, 300.0f);
+    config_.morphOutMs       = std::clamp(config_.morphOutMs, 30.0f, 500.0f);
+    config_.glowStrength     = std::clamp(config_.glowStrength, 0.0f, 1.0f);
+    config_.autoHideDelaySec = std::clamp(config_.autoHideDelaySec, 0.0f, 300.0f);
+    config_.maxTrailNodes    = std::clamp(config_.maxTrailNodes, 12, 48);
 
-    if (GetFileLastWriteTime(path_, lastWriteTime_)) {
-        hasWriteTime_ = true;
-    }
+    TouchWriteTime();
     return true;
 }
 
@@ -227,6 +380,8 @@ bool ConfigManager::Save() const {
     ofs << std::fixed << std::setprecision(2);
     ofs << "{\n";
     ofs << "  \"preset\": \"" << PresetKeyName(config_.preset) << "\",\n";
+    ofs << "  \"cursorStyle\": \"" << CursorStyleKeyName(config_.cursorStyle) << "\",\n";
+    ofs << "  \"trailStyle\": \"" << TrailStyleKeyName(config_.trailStyle) << "\",\n";
     ofs << "  \"arrowSize\": " << config_.arrowSize << ",\n";
     ofs << "  \"trailWidth\": " << config_.trailWidth << ",\n";
     ofs << "  \"trailDurationMs\": " << config_.trailDurationMs << ",\n";
@@ -239,9 +394,13 @@ bool ConfigManager::Save() const {
     ofs << "  \"hideSystemArrow\": " << (config_.hideSystemArrow ? "true" : "false") << ",\n";
     ofs << "  \"pauseInFullscreen\": " << (config_.pauseInFullscreen ? "true" : "false") << ",\n";
     ofs << "  \"clickPulse\": " << (config_.clickPulse ? "true" : "false") << ",\n";
+    ofs << "  \"directionalRecovery\": " << (config_.directionalRecovery ? "true" : "false") << ",\n";
     ofs << "  \"glowStrength\": " << config_.glowStrength << ",\n";
+    ofs << "  \"autoHideDelaySec\": " << config_.autoHideDelaySec << ",\n";
+    ofs << "  \"maxTrailNodes\": " << config_.maxTrailNodes << ",\n";
     ofs << "  \"customColor\": \"" << config_.customColorHex << "\",\n";
-    ofs << "  \"customAccent\": \"" << config_.customAccentHex << "\"\n";
+    ofs << "  \"customAccent\": \"" << config_.customAccentHex << "\",\n";
+    ofs << "  \"customTrailColor\": \"" << config_.customTrailHex << "\"\n";
     ofs << "}\n";
     return true;
 }
@@ -260,8 +419,25 @@ bool ConfigManager::PollHotReload() {
 void ConfigManager::SetPreset(ThemePreset preset) {
     config_.preset = preset;
     Save();
-    GetFileLastWriteTime(path_, lastWriteTime_);
-    hasWriteTime_ = true;
+    TouchWriteTime();
+}
+
+void ConfigManager::SetCursorStyle(CursorStyle style) {
+    config_.cursorStyle = style;
+    Save();
+    TouchWriteTime();
+}
+
+void ConfigManager::SetTrailStyle(TrailStyle style) {
+    config_.trailStyle = style;
+    Save();
+    TouchWriteTime();
+}
+
+void ConfigManager::SetAutoHideDelaySec(float sec) {
+    config_.autoHideDelaySec = std::clamp(sec, 0.0f, 300.0f);
+    Save();
+    TouchWriteTime();
 }
 
 } // namespace fc

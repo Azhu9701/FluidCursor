@@ -186,19 +186,63 @@ void TrayUI::ShowContextMenu(
                 CMD_TOGGLE_ENABLE, L"启用动态变形拖尾\tCtrl+Alt+M");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    // Theme presets submenu (inline for fast 1-click access)
-    AppendMenuW(menu, MF_STRING | (cfg.preset == ThemePreset::Mist ? MF_CHECKED : 0),
-                CMD_PRESET_MIST, L"风格：极简雾白（视频同款）");
-    AppendMenuW(menu, MF_STRING | (cfg.preset == ThemePreset::Skydive ? MF_CHECKED : 0),
-                CMD_PRESET_SKYDIVE, L"风格：Skydive 冰蓝清透");
-    AppendMenuW(menu, MF_STRING | (cfg.preset == ThemePreset::Obsidian ? MF_CHECKED : 0),
-                CMD_PRESET_OBSIDIAN, L"风格：墨曜暗灰（高对比）");
-    AppendMenuW(menu, MF_STRING | (cfg.preset == ThemePreset::Pure ? MF_CHECKED : 0),
-                CMD_PRESET_PURE, L"风格：极轻幽影（深色专注）");
+    // Theme presets submenu
+    HMENU themeMenu = CreatePopupMenu();
+    AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Mist ? MF_CHECKED : 0),
+                CMD_PRESET_MIST, L"极简雾白（视频同款）");
+    AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Skydive ? MF_CHECKED : 0),
+                CMD_PRESET_SKYDIVE, L"Skydive 冰蓝清透");
+    AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Obsidian ? MF_CHECKED : 0),
+                CMD_PRESET_OBSIDIAN, L"墨曜暗灰（高对比）");
+    AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Pure ? MF_CHECKED : 0),
+                CMD_PRESET_PURE, L"极轻幽影（深色专注）");
+    AppendMenuW(themeMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Custom ? MF_CHECKED : 0),
+                CMD_PRESET_CUSTOM, L"自定义 HEX 配色 (config.json)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themeMenu), L"颜色主题");
+
+    // Cursor geometry style submenu
+    HMENU styleMenu = CreatePopupMenu();
+    AppendMenuW(styleMenu, MF_STRING | (cfg.cursorStyle == CursorStyle::Skydive ? MF_CHECKED : 0),
+                CMD_STYLE_SKYDIVE, L"Skydive 圆角无柄箭头");
+    AppendMenuW(styleMenu, MF_STRING | (cfg.cursorStyle == CursorStyle::Classic ? MF_CHECKED : 0),
+                CMD_STYLE_CLASSIC, L"经典带柄锐角箭头");
+    AppendMenuW(styleMenu, MF_STRING | (cfg.cursorStyle == CursorStyle::Osu ? MF_CHECKED : 0),
+                CMD_STYLE_OSU, L"osu! 圆环准星");
+    AppendMenuW(styleMenu, MF_STRING | (cfg.cursorStyle == CursorStyle::Dot ? MF_CHECKED : 0),
+                CMD_STYLE_DOT, L"极简悬浮光点");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu), L"指针样式");
+
+    // Trail style submenu
+    HMENU trailMenu = CreatePopupMenu();
+    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Comet ? MF_CHECKED : 0),
+                CMD_TRAIL_COMET, L"液态彗星流光（默认）");
+    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Neon ? MF_CHECKED : 0),
+                CMD_TRAIL_NEON, L"霓虹辉光丝带");
+    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Beads ? MF_CHECKED : 0),
+                CMD_TRAIL_BEADS, L"osu! 光点尾迹");
+    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Minimal ? MF_CHECKED : 0),
+                CMD_TRAIL_MINIMAL, L"极细轻盈丝线");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trailMenu), L"拖尾样式");
+
+    // Smooth auto-hide idle cursor submenu
+    HMENU hideMenu = CreatePopupMenu();
+    bool ahOff = (cfg.autoHideDelaySec < 0.5f);
+    bool ah2   = (cfg.autoHideDelaySec >= 0.5f && cfg.autoHideDelaySec < 3.5f);
+    bool ah5   = (cfg.autoHideDelaySec >= 3.5f && cfg.autoHideDelaySec < 7.5f);
+    bool ah10  = (cfg.autoHideDelaySec >= 7.5f);
+    AppendMenuW(hideMenu, MF_STRING | (ahOff ? MF_CHECKED : 0), CMD_AUTOHIDE_OFF, L"关闭（常显）");
+    AppendMenuW(hideMenu, MF_STRING | (ah2 ? MF_CHECKED : 0),   CMD_AUTOHIDE_2S,  L"静止 2 秒后渐隐");
+    AppendMenuW(hideMenu, MF_STRING | (ah5 ? MF_CHECKED : 0),   CMD_AUTOHIDE_5S,  L"静止 5 秒后渐隐");
+    AppendMenuW(hideMenu, MF_STRING | (ah10 ? MF_CHECKED : 0),  CMD_AUTOHIDE_10S, L"静止 10 秒后渐隐");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hideMenu), L"静止自动隐藏指针");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (cfg.hideSystemArrow ? MF_CHECKED : 0),
-                CMD_TOGGLE_HIDE_ARROW, L"移动时隐藏原生箭头（融合变形）");
+                CMD_TOGGLE_HIDE_ARROW, L"移动时隐藏原生指针（融合变形）");
+    AppendMenuW(menu, MF_STRING | (cfg.directionalRecovery ? MF_CHECKED : 0),
+                CMD_TOGGLE_DIR_RECOVER, L"顺逆时针惯性回正动画");
     AppendMenuW(menu, MF_STRING | (cfg.clickPulse ? MF_CHECKED : 0),
                 CMD_TOGGLE_CLICK_PULSE, L"点击微光波纹反馈");
     AppendMenuW(menu, MF_STRING | (cfg.pauseInFullscreen ? MF_CHECKED : 0),

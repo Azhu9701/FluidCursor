@@ -4,7 +4,7 @@
 #include "motion_engine.h"
 
 #include <Windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_3.h>
 #include <dcomp.h>
 #include <wrl/client.h>
@@ -34,7 +34,12 @@ struct MonitorOverlay {
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcompTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcompVisual;
+    HANDLE frameWaitable = nullptr;
 
+    // 2-frame dirty-rect history for zero-fullscreen-clear FLIP_SEQUENTIAL + Present1 partial updates
+    RECT prevDirty[2]{};
+    bool hasPrevDirty[2]{ false, false };
+    bool partialPresentOk = true;
     bool hasDrawnContent = false;
 };
 
@@ -61,12 +66,14 @@ public:
     bool HandleDeviceLostIfNeeded(const std::vector<MonitorWindowDesc>& windows);
     bool NeedsDeviceReset() const { return deviceLost_; }
 
-    // Render one frame across all monitors that overlap the active motion bounds (non-blocking Present)
-    void RenderFrame(
+    // Render one frame across all monitors that overlap the active motion bounds.
+    // Returns false if skipped due to low-end GPU backpressure (keeps latency strictly <= 1 frame!).
+    bool RenderFrame(
         const MotionSnapshot& snap,
         const AppConfig& cfg,
         bool showArrow,
-        bool visible);
+        bool visible,
+        bool forceSubmit = false);
 
     // Query DPI scale and native refresh rate of the monitor containing point
     float GetDpiScaleAt(POINT pt) const;
@@ -75,19 +82,22 @@ public:
     // Retrieve attached overlay HWNDs (for Z-order occlusion checks)
     std::vector<HWND> GetOverlayWindows() const;
 
-    // Offline GPU verification: renders multi-stage velocity morph & multi-shape showcase PNGs
+    // Offline GPU verification: renders multi-stage velocity morph & multi-shape/style showcase PNGs
     bool RenderVerificationSheet(const std::wstring& outPngPath, const AppConfig& cfg);
     bool RenderShapesShowcase(const std::wstring& outPngPath, const AppConfig& cfg);
 
 private:
     struct alignas(16) FrameCBData {
         float viewportOriginSize[4];
-        float quadBounds[4];
+        float quadCorners01[4];
+        float quadCorners23[4];
+        float trailBounds[4];
         float headState[4];
         float geomParams[4];
         float clickState[4];
         float styleParams[4];
         float shapeState[4];
+        float variantParams[4];
 
         float arrowFillColor[4];
         float arrowRimColor[4];
@@ -115,6 +125,7 @@ private:
     Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1_;
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcompDevice_;
 
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob_;
