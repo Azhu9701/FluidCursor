@@ -22,12 +22,11 @@ TrayUI::~TrayUI() {
 }
 
 HICON TrayUI::CreateDynamicTrayIcon() {
-    // Procedurally draw a crisp 32x32 Skydive-style rounded dart + misty arc icon
     const int W = 32, H = 32;
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
     bi.bV5Width = W;
-    bi.bV5Height = -H; // top-down
+    bi.bV5Height = -H;
     bi.bV5Planes = 1;
     bi.bV5BitCount = 32;
     bi.bV5Compression = BI_BITFIELDS;
@@ -45,31 +44,25 @@ HICON TrayUI::CreateDynamicTrayIcon() {
     auto* px = static_cast<uint32_t*>(bits);
     std::memset(px, 0, W * H * sizeof(uint32_t));
 
-    // Draw a glowing sky-blue/white crescent trail + rounded upper-left dart
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             float fx = static_cast<float>(x) + 0.5f;
             float fy = static_cast<float>(y) + 0.5f;
-
-            // Soft circular dark-slate badge with glowing blue rim
             float dx = fx - 16.0f;
             float dy = fy - 16.0f;
             float distC = std::hypot(dx, dy);
 
             float r = 0, g = 0, b = 0, a = 0;
 
-            // Subtle translucent dark-indigo backdrop circle
             if (distC < 15.2f) {
                 float edge = std::clamp(15.2f - distC, 0.0f, 1.0f);
                 r = 0.12f; g = 0.16f; b = 0.24f; a = 0.92f * edge;
-                // Rim highlight
                 float rim = std::exp(-std::abs(distC - 14.0f) * 1.4f);
                 r += 0.26f * rim;
                 g += 0.58f * rim;
                 b += 0.96f * rim;
             }
 
-            // Sweeping tail arc from bottom-right to upper-left
             float bestTrail = 0.0f;
             for (int s = 0; s < 16; ++s) {
                 float t = static_cast<float>(s) / 15.0f;
@@ -87,14 +80,12 @@ HICON TrayUI::CreateDynamicTrayIcon() {
                 a = std::max(a, bestTrail);
             }
 
-            // Rounded dart pointer pointing upper-left at (9, 8)
             float angle = -2.15f;
             float ca = std::cos(angle), sa = std::sin(angle);
             float rx = fx - 9.0f;
             float ry = fy - 8.0f;
             float lx = rx * ca + ry * sa;
             float ly = -rx * sa + ry * ca;
-            // Simple dart wedge in local coords (tip at 0, body in [-12, 0])
             float halfW = std::clamp((-lx) * 0.48f, 0.0f, 6.2f);
             float dDart = 10.0f;
             if (lx <= 1.2f && lx >= -13.0f) {
@@ -102,7 +93,6 @@ HICON TrayUI::CreateDynamicTrayIcon() {
                 float dBack = -lx - 11.5f;
                 float dFront = lx;
                 dDart = std::max(dSide, std::max(dBack, dFront)) - 1.2f;
-                // Carve rear concave notch
                 float dNotch = std::hypot(lx + 14.2f, ly) - 4.4f;
                 dDart = std::max(dDart, -dNotch);
             }
@@ -136,21 +126,41 @@ HICON TrayUI::CreateDynamicTrayIcon() {
     return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-bool TrayUI::Initialize(HWND hostHwnd) {
-    if (added_) return true;
-
-    icon_ = CreateDynamicTrayIcon();
+bool TrayUI::Initialize(HWND hostHwnd, bool visible) {
+    hostHwnd_ = hostHwnd;
+    if (!icon_) {
+        icon_ = CreateDynamicTrayIcon();
+    }
     std::memset(&nid_, 0, sizeof(nid_));
     nid_.cbSize = sizeof(nid_);
-    nid_.hWnd = hostHwnd;
+    nid_.hWnd = hostHwnd_;
     nid_.uID = 1;
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAY_ICON;
     nid_.hIcon = icon_;
-    wcsncpy_s(nid_.szTip, L"FluidCursor - 双击打开设置 / 右键快捷菜单 (Ctrl+Alt+M)", _TRUNCATE);
+    wcsncpy_s(nid_.szTip, L"FluidCursor - 双击打开设置 / 右键快捷菜单 (Ctrl+Alt+S)", _TRUNCATE);
 
-    added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
-    return added_;
+    if (visible) {
+        added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+        return added_;
+    }
+    added_ = false;
+    return true;
+}
+
+void TrayUI::SetVisible(bool visible, bool enabled, ThemePreset preset) {
+    if (!hostHwnd_) return;
+    if (visible && !added_) {
+        nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid_.hIcon = icon_;
+        added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+        if (added_) {
+            UpdateTooltip(enabled, preset);
+        }
+    } else if (!visible && added_) {
+        Shell_NotifyIconW(NIM_DELETE, &nid_);
+        added_ = false;
+    }
 }
 
 void TrayUI::Shutdown() {
@@ -162,6 +172,7 @@ void TrayUI::Shutdown() {
         DestroyIcon(icon_);
         icon_ = nullptr;
     }
+    hostHwnd_ = nullptr;
 }
 
 void TrayUI::UpdateTooltip(bool enabled, ThemePreset preset) {
@@ -177,18 +188,18 @@ void TrayUI::ShowContextMenu(
     HWND hostHwnd,
     bool enabled,
     const AppConfig& cfg,
+    bool uiAccessActive,
     const std::function<void(bool)>& onMenuOpenState) {
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, L"打开设置面板...");
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, L"打开设置面板...\tCtrl+Alt+S");
     SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS, FALSE);
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0),
                 CMD_TOGGLE_ENABLE, L"启用动态变形拖尾\tCtrl+Alt+M");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    // Theme presets submenu
     HMENU themeMenu = CreatePopupMenu();
     AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Mist ? MF_CHECKED : 0),
                 CMD_PRESET_MIST, L"极简雾白（视频同款）");
@@ -203,7 +214,6 @@ void TrayUI::ShowContextMenu(
                 CMD_PRESET_CUSTOM, L"自定义 HEX 配色 (config.json)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themeMenu), L"颜色主题");
 
-    // Cursor geometry style submenu
     HMENU styleMenu = CreatePopupMenu();
     AppendMenuW(styleMenu, MF_STRING | (cfg.cursorStyle == CursorStyle::Skydive ? MF_CHECKED : 0),
                 CMD_STYLE_SKYDIVE, L"Skydive 圆角无柄箭头");
@@ -215,7 +225,6 @@ void TrayUI::ShowContextMenu(
                 CMD_STYLE_DOT, L"极简悬浮光点");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu), L"指针样式");
 
-    // Trail style submenu
     HMENU trailMenu = CreatePopupMenu();
     AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Comet ? MF_CHECKED : 0),
                 CMD_TRAIL_COMET, L"液态彗星流光（默认）");
@@ -225,9 +234,10 @@ void TrayUI::ShowContextMenu(
                 CMD_TRAIL_BEADS, L"osu! 光点尾迹");
     AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Minimal ? MF_CHECKED : 0),
                 CMD_TRAIL_MINIMAL, L"极细轻盈丝线");
+    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Fluid ? MF_CHECKED : 0),
+                CMD_TRAIL_FLUID, L"流体虹彩涡流");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trailMenu), L"拖尾样式");
 
-    // Smooth auto-hide idle cursor submenu
     HMENU hideMenu = CreatePopupMenu();
     bool ahOff = (cfg.autoHideDelaySec < 0.5f);
     bool ah2   = (cfg.autoHideDelaySec >= 0.5f && cfg.autoHideDelaySec < 3.5f);
@@ -243,8 +253,8 @@ void TrayUI::ShowContextMenu(
 
     AppendMenuW(menu, MF_STRING | (cfg.hideSystemArrow ? MF_CHECKED : 0),
                 CMD_TOGGLE_HIDE_ARROW, L"移动时隐藏原生指针（融合变形）");
-    AppendMenuW(menu, MF_STRING | (cfg.followMoveDirection ? MF_CHECKED : 0),
-                CMD_TOGGLE_FOLLOW_DIR, L"移动时箭头指向移动方向");
+    AppendMenuW(menu, MF_STRING | (cfg.physicsMotionBlur ? MF_CHECKED : 0),
+                CMD_TOGGLE_PHYSICS_BLUR, L"物理运动模糊拖尾（按帧位移）");
     AppendMenuW(menu, MF_STRING | (cfg.directionalRecovery ? MF_CHECKED : 0),
                 CMD_TOGGLE_DIR_RECOVER, L"顺逆时针惯性回正动画");
     AppendMenuW(menu, MF_STRING | (cfg.clickPulse ? MF_CHECKED : 0),
@@ -253,6 +263,11 @@ void TrayUI::ShowContextMenu(
                 CMD_TOGGLE_FULLSCREEN, L"全屏游戏/视频自动暂停");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
+    AppendMenuW(menu, MF_STRING | (uiAccessActive ? MF_CHECKED : 0),
+                CMD_INSTALL_UIACCESS,
+                uiAccessActive ? L"已启用系统界面覆盖（点击卸载）..." : L"启用系统界面覆盖（开始菜单/控制栏/输入法）...");
+    AppendMenuW(menu, MF_STRING | (cfg.hideTrayIcon ? MF_CHECKED : 0),
+                CMD_TOGGLE_HIDE_TRAY, L"隐藏托盘图标（Ctrl+Alt+S 打开设置）");
     AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, L"编辑参数配置 (config.json)...");
     AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0),
                 CMD_TOGGLE_AUTOSTART, L"开机自动启动");

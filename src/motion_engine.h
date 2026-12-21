@@ -20,6 +20,7 @@ struct MotionSnapshot {
     float headX = 0.0f;
     float headY = 0.0f;
     float dpiScale = 1.0f;
+    float timeSec = 0.0f; // Continuous shader animation clock (for Wait/AppStarting spinners & Fluid trail)
 
     // Velocity morph state: 0 = crisp cursor shape, 1 = fully melted into fluid trail
     float morph = 0.0f;
@@ -37,10 +38,10 @@ struct MotionSnapshot {
     float curveSpin = 0.0f;       // Signed CW(+)/CCW(-) flourish during bloom recovery [-1..1]
     float masterOpacity = 1.0f;   // Smooth auto-hide fade factor [0..1]
 
-    // Resampled smooth Catmull-Rom ribbon nodes (index 0 = head, back = tail)
+    // Resampled smooth centripetal Catmull-Rom ribbon nodes (index 0 = head, back = tail)
     std::vector<TrailNode> trail;
 
-    // Axis-aligned bounding box covering cursor + trail + glow (used for monitor culling & Present1 dirty rects)
+    // Axis-aligned bounding box covering cursor + trail + glow (used for monitor culling & scissor)
     float minX = 0.0f;
     float minY = 0.0f;
     float maxX = 0.0f;
@@ -65,7 +66,7 @@ struct MotionSnapshot {
 
 class MotionEngine {
 public:
-    static constexpr size_t kMaxShaderTrailPoints = 48;
+    static constexpr size_t kMaxShaderTrailPoints = 128;
     // Standard upper-left pointer orientation (-116 deg in screen Y-down coords)
     static constexpr float kRestAngleRad = -2.0245819f;
 
@@ -79,7 +80,7 @@ public:
     // Notify mouse button down/up for subtle tactile feedback
     void OnMouseButton(bool down, float x, float y, double nowSec);
 
-    // Advance physics, velocity morph, CW/CCW recovery, auto-hide fade, and cross-shape morphing
+    // Advance physics, velocity/displacement morph, CW/CCW recovery, auto-hide fade, and cross-shape morphing
     MotionSnapshot Step(
         double nowSec,
         float dpiScale,
@@ -106,9 +107,11 @@ private:
 
     void BuildSmoothTrail(
         double nowSec,
+        float dt,
         float dpiScale,
         const AppConfig& cfg,
         float trailVisibility,
+        float maxTrailLenPx,
         std::vector<TrailNode>& outTrail) const;
 
     std::deque<RawSample> speedWindow_;
@@ -121,8 +124,11 @@ private:
 
     float headX_ = 0.0f;
     float headY_ = 0.0f;
+    float prevFrameX_ = 0.0f;
+    float prevFrameY_ = 0.0f;
 
     float smoothSpeedDip_ = 0.0f;
+    float smoothFrameDispDip_ = 0.0f;
     float morph_ = 0.0f;
     float trailVis_ = 0.0f;
 
@@ -130,7 +136,6 @@ private:
     float moveDirY_ = -0.89879f;
     float moveAngle_ = kRestAngleRad;
     float renderAngle_ = kRestAngleRad;
-    float followWeight_ = 0.0f; // Smooth blend [0..1] for pointing arrow along move direction
 
     // CW (+) / CCW (-) curvature tracking for winding-aware bloom recovery
     float curveSpinSmooth_ = 0.0f;

@@ -195,6 +195,7 @@ const wchar_t* TrailStyleDisplayName(TrailStyle style) {
     case TrailStyle::Neon:    return L"霓虹辉光丝带";
     case TrailStyle::Beads:   return L"osu! 光点尾迹";
     case TrailStyle::Minimal: return L"极细轻盈丝线";
+    case TrailStyle::Fluid:   return L"流体虹彩涡流";
     }
     return L"液态彗星流光";
 }
@@ -205,6 +206,7 @@ std::string TrailStyleKeyName(TrailStyle style) {
     case TrailStyle::Neon:    return "neon";
     case TrailStyle::Beads:   return "beads";
     case TrailStyle::Minimal: return "minimal";
+    case TrailStyle::Fluid:   return "fluid";
     }
     return "comet";
 }
@@ -214,6 +216,7 @@ TrailStyle ParseTrailStyleKey(const std::string& key) {
     if (k == "neon") return TrailStyle::Neon;
     if (k == "beads" || k == "osu") return TrailStyle::Beads;
     if (k == "minimal") return TrailStyle::Minimal;
+    if (k == "fluid") return TrailStyle::Fluid;
     return TrailStyle::Comet;
 }
 
@@ -273,7 +276,6 @@ ThemeColors AppConfig::ResolveTheme() const {
             ParseHexRGB(customTrailHex, tr, tg, tb);
         }
 
-        // Auto-adapt contrast rim based on fill luminance so custom themes stay readable on dark & light windows
         float fillLuma = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
         float rimR = ar, rimG = ag, rimB = ab, rimA = 0.80f;
         if (fillLuma < 0.25f) {
@@ -294,11 +296,14 @@ ThemeColors AppConfig::ResolveTheme() const {
     }
     }
 
-    // Apply trail style visual tuning cleanly on top of any theme
     if (trailStyle == TrailStyle::Neon) {
         t.glowBoost = std::clamp(t.glowBoost + 0.55f, 0.55f, 1.0f);
         t.trailAlphaScale = std::min(t.trailAlphaScale * 1.18f, 1.6f);
         t.trailEdge.a = std::max(t.trailEdge.a, 0.58f);
+    } else if (trailStyle == TrailStyle::Fluid) {
+        t.glowBoost = std::clamp(t.glowBoost + 0.50f, 0.52f, 1.0f);
+        t.trailAlphaScale = std::min(t.trailAlphaScale * 1.22f, 1.65f);
+        t.trailEdge.a = std::max(t.trailEdge.a, 0.54f);
     } else if (trailStyle == TrailStyle::Minimal) {
         t.glowBoost *= 0.45f;
         t.trailAlphaScale *= 0.85f;
@@ -349,7 +354,8 @@ bool ConfigManager::Load() {
     ExtractJsonBool(content, "pauseInFullscreen", config_.pauseInFullscreen);
     ExtractJsonBool(content, "clickPulse", config_.clickPulse);
     ExtractJsonBool(content, "directionalRecovery", config_.directionalRecovery);
-    ExtractJsonBool(content, "followMoveDirection", config_.followMoveDirection);
+    ExtractJsonBool(content, "physicsMotionBlur", config_.physicsMotionBlur);
+    ExtractJsonBool(content, "hideTrayIcon", config_.hideTrayIcon);
     ExtractJsonFloat(content, "glowStrength", config_.glowStrength);
     ExtractJsonFloat(content, "autoHideDelaySec", config_.autoHideDelaySec);
     ExtractJsonInt(content, "maxTrailNodes", config_.maxTrailNodes);
@@ -374,7 +380,7 @@ void ConfigManager::ClampConfig(AppConfig& cfg) {
     cfg.morphOutMs       = std::clamp(cfg.morphOutMs, 30.0f, 500.0f);
     cfg.glowStrength     = std::clamp(cfg.glowStrength, 0.0f, 1.0f);
     cfg.autoHideDelaySec = std::clamp(cfg.autoHideDelaySec, 0.0f, 300.0f);
-    cfg.maxTrailNodes    = std::clamp(cfg.maxTrailNodes, 12, 48);
+    cfg.maxTrailNodes    = std::clamp(cfg.maxTrailNodes, 12, 128);
 }
 
 COLORREF ConfigManager::ParseHexToColorRef(const std::string& hex, COLORREF fallback) {
@@ -416,7 +422,8 @@ bool ConfigManager::Save() const {
     ofs << "  \"pauseInFullscreen\": " << (config_.pauseInFullscreen ? "true" : "false") << ",\n";
     ofs << "  \"clickPulse\": " << (config_.clickPulse ? "true" : "false") << ",\n";
     ofs << "  \"directionalRecovery\": " << (config_.directionalRecovery ? "true" : "false") << ",\n";
-    ofs << "  \"followMoveDirection\": " << (config_.followMoveDirection ? "true" : "false") << ",\n";
+    ofs << "  \"physicsMotionBlur\": " << (config_.physicsMotionBlur ? "true" : "false") << ",\n";
+    ofs << "  \"hideTrayIcon\": " << (config_.hideTrayIcon ? "true" : "false") << ",\n";
     ofs << "  \"glowStrength\": " << config_.glowStrength << ",\n";
     ofs << "  \"autoHideDelaySec\": " << config_.autoHideDelaySec << ",\n";
     ofs << "  \"maxTrailNodes\": " << config_.maxTrailNodes << ",\n";

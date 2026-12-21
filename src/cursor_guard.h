@@ -7,22 +7,28 @@
 namespace fc {
 
 enum class CursorShape : int {
-    Arrow      = 0, // OCR_NORMAL    / IDC_ARROW
-    Hand       = 1, // OCR_HAND      / IDC_HAND
-    IBeam      = 2, // OCR_IBEAM     / IDC_IBEAM
-    ResizeH    = 3, // OCR_SIZEWE    / IDC_SIZEWE
-    ResizeV    = 4, // OCR_SIZENS    / IDC_SIZENS
-    ResizeNWSE = 5, // OCR_SIZENWSE  / IDC_SIZENWSE
-    ResizeNESW = 6, // OCR_SIZENESW  / IDC_SIZENESW
-    Cross      = 7, // OCR_CROSS     / IDC_CROSS
-    MoveAll    = 8, // OCR_SIZEALL   / IDC_SIZEALL
-    Count      = 9
+    Arrow       = 0,  // OCR_NORMAL      / IDC_ARROW
+    Hand        = 1,  // OCR_HAND        / IDC_HAND
+    IBeam       = 2,  // OCR_IBEAM       / IDC_IBEAM
+    ResizeH     = 3,  // OCR_SIZEWE      / IDC_SIZEWE
+    ResizeV     = 4,  // OCR_SIZENS      / IDC_SIZENS
+    ResizeNWSE  = 5,  // OCR_SIZENWSE    / IDC_SIZENWSE
+    ResizeNESW  = 6,  // OCR_SIZENESW    / IDC_SIZENESW
+    Cross       = 7,  // OCR_CROSS       / IDC_CROSS
+    MoveAll     = 8,  // OCR_SIZEALL     / IDC_SIZEALL
+    AppStarting = 9,  // OCR_APPSTARTING / IDC_APPSTARTING (arrow + spinning liquid arc)
+    Wait        = 10, // OCR_WAIT        / IDC_WAIT (luminous spinning liquid ring)
+    Count       = 11
 };
+
+inline bool IsAnimatedCursorShape(CursorShape s) {
+    return s == CursorShape::AppStarting || s == CursorShape::Wait;
+}
 
 enum class CursorControlMode {
     CustomCursorAndTrail, // Recognized standard cursor hidden; render unified SDF shape + morph + trail
     TrailOnly,            // Custom app cursor (e.g. PS brush) or user chose not to hide system cursors
-    Suspended             // Hidden by app/game, fullscreen game, Win11 Shell/ControlCenter/elevated window, or paused
+    Suspended             // Hidden by app/game, fullscreen game, unliftable higher-band/elevated window, or paused
 };
 
 struct CursorGuardState {
@@ -42,6 +48,9 @@ public:
     // Emergency restore safe to call from crash/exit/guardian handlers
     static void EmergencyRestoreSystemCursors();
 
+    // Returns true if current process is running with genuine Windows UIAccess (ZBID_UIACCESS)
+    static bool IsCurrentProcessUIAccess();
+
     // Update hiding state and detect exact active cursor shape.
     // desktopAccessible is false when UAC Secure Desktop or Lock Screen is active.
     CursorGuardState Update(
@@ -60,9 +69,8 @@ private:
     bool CreateTransparentCursorSlots();
     void SetCursorsHidden(bool hide);
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
-    bool IsBusyWaitCursor(HCURSOR hCur) const;
     bool IsFullscreenAppActive() const;
-    bool IsHighBandOrElevatedWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
+    bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost);
 
     using GetWindowBandFn = BOOL(WINAPI*)(HWND, PDWORD);
@@ -84,7 +92,8 @@ private:
     HWND cachedHit_ = nullptr;
     HWND cachedHitRoot_ = nullptr;
     HWND lastLiftAttemptHwnd_ = nullptr;
-    bool cachedHitHighBand_ = false;
+    int liftAttemptsForHwnd_ = 0;
+    bool cachedHitUnliftable_ = false;
     ULONGLONG lastZOrderPollMs_ = 0;
     ULONGLONG lastOcclusionChangeMs_ = 0;
     ULONGLONG lastFullscreenCheckMs_ = 0;

@@ -17,7 +17,7 @@ cbuffer FrameCB : register(b0)
     float4 clickState;         // x = clickScale, y = clickPulse [0..1], zw = clickPos local px
     float4 styleParams;        // x = trailPeakOpacity, y = glowBoost, z = trailCount, w = masterOpacity [0..1]
     float4 shapeState;         // x = prevShape, y = currShape, z = shapeBlend [0..1], w = curveSpin [-1..1]
-    float4 variantParams;      // x = cursorStyle (0..3), y = trailStyle (0..3), zw = unused
+    float4 variantParams;      // x = cursorStyle (0..3), y = trailStyle (0..4), z = timeSec, w = unused
 
     float4 arrowFillColor;     // rgba
     float4 arrowRimColor;      // rgba
@@ -25,7 +25,7 @@ cbuffer FrameCB : register(b0)
     float4 trailCoreColor;     // rgba
     float4 trailEdgeColor;     // rgba
 
-    float4 trailNodes[48];     // xy = local px, z = radius px, w = normalized alpha [0..1]
+    float4 trailNodes[128];    // xy = local px, z = radius px, w = normalized alpha [0..1]
 };
 
 static const float PI = 3.14159265359;
@@ -80,6 +80,21 @@ float sdRoundedBox(float2 p, float2 b, float r)
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
+// Exact analytical 2D SDF for a rounded circular arc centered at origin
+// spinAngle = orientation of arc center, halfAperture = half angular span in radians
+float sdArcRing(float2 p, float spinAngle, float halfAperture, float radius, float thick)
+{
+    float ca = cos(-spinAngle);
+    float sa = sin(-spinAngle);
+    float2 q = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+    q.y = abs(q.y);
+    float2 sc = float2(cos(halfAperture), sin(halfAperture));
+    float d = (sc.y * q.x > sc.x * q.y)
+        ? length(q - sc * radius)
+        : abs(length(q) - radius);
+    return d - thick;
+}
+
 float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2)
 {
     float2 e0 = p1 - p0;
@@ -111,9 +126,7 @@ inline constexpr const char* kFluidCursorHLSL_Part2 = R"HLSL(
 // Individual analytical 2D SDF shapes (all in screen-relative coords rel = pix - head)
 // -------------------------------------------------------------------------
 
-// 0a: OpenAI Skydive inspired rounded stemless dart
-// Centroid/bevel-anchored morph: both tip and base converge smoothly toward the diagonal visual
-// centroid (-0.40*L) before gliding into the comet head, eliminating abrupt base pop at normal speed!
+// 0a: OpenAI Skydive inspired rounded stemless dart (bevel-centroid morph)
 float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, float curveSpin)
 {
     float ca = cos(angle);
@@ -134,13 +147,11 @@ float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, 
     float targetHeadR = rHead * (1.0 - 0.12 * midPulse);
     float rCorner = lerp(baseTipR, targetHeadR, mCorner);
 
-    // Visual centroid sits along the diagonal bevel (~40% behind tip), gliding to (0,0) as trail takes over
     float pivotX = lerp(-L * 0.40, 0.0, mMerge);
     float ax     = lerp(-baseTipR, pivotX, mLen);
     float backX  = lerp(-(L - baseTipR), pivotX, mLen);
     float halfW  = lerp(max(baseW - baseTipR, 0.5), 0.0, pow(mWing, 0.85));
 
-    // Distinct CW/CCW outer-wing lead during mid-bloom (strictly 0 when resting at morph = 0!)
     float asym = clamp(curveSpin, -1.0, 1.0) * midPulse * 0.18;
     float halfWPos = max(halfW * (1.0 + asym), 0.0);
     float halfWNeg = max(halfW * (1.0 - asym), 0.0);
@@ -178,7 +189,7 @@ float sdSkydiveDart(float2 rel, float L, float rHead, float angle, float morph, 
     return dTri;
 }
 
-// 0b: Classic modern pointed arrow with refined short stem (centroid-anchored melt)
+// 0b: Classic modern pointed arrow with refined short stem
 float sdClassicArrow(float2 rel, float L, float rHead, float angle, float morph, float curveSpin)
 {
     float ca = cos(angle);
@@ -217,7 +228,6 @@ float sdClassicArrow(float2 rel, float L, float rHead, float angle, float morph,
         dTri = lerp(dSeg, triRaw, smoothstep(0.15, 1.0, halfW));
     }
 
-    // Crisp classic short stem retracting organically into the centroid body
     float stemVis = 1.0 - smoothstep(0.04, 0.54, morph);
     if (stemVis > 0.01)
     {
@@ -230,7 +240,7 @@ float sdClassicArrow(float2 rel, float L, float rHead, float angle, float morph,
     return dTri;
 }
 
-// 0c: osu! inspired luminous precision ring + center dot (hotspot centered at (0,0))
+// 0c: osu! inspired luminous precision ring + center dot
 float sdOsuCursor(float2 rel, float L, float rHead, float morph)
 {
     float dist = length(rel);
@@ -247,7 +257,7 @@ float sdOsuCursor(float2 rel, float L, float rHead, float morph)
     return lerp(dRest, dBall, smoothstep(0.06, 0.82, morph));
 }
 
-// 0d: Minimalist floating orb that stretches sleekly into the comet head
+// 0d: Minimalist floating orb
 float sdDotCursor(float2 rel, float L, float rHead, float angle, float morph)
 {
     float ca = cos(angle);
@@ -275,7 +285,7 @@ float sdArrowShape(float2 rel, float L, float rHead, float angle, float morph, f
     }
 }
 
-// 1: Modern rounded pointing hand (hotspot locked at top of index fingertip (0,0))
+// 1: Modern rounded pointing hand
 float sdHandShape(float2 rel, float L)
 {
     float ca = 0.99452;
@@ -296,7 +306,7 @@ float sdHandShape(float2 rel, float L)
     return dBody;
 }
 
-// 2: Refined minimalist I-Beam text cursor (hotspot centered at (0,0))
+// 2: Refined minimalist I-Beam text cursor
 float sdIBeamShape(float2 rel, float L)
 {
     float halfH = 0.48 * L;
@@ -310,7 +320,7 @@ float sdIBeamShape(float2 rel, float L)
     return smin(dStem, min(dTop, dBot), 0.075 * L);
 }
 
-// 3..6: Unified rounded double-headed resize arrow along arbitrary axisAngle (hotspot at (0,0))
+// 3..6: Unified rounded double-headed resize arrow along arbitrary axisAngle
 float sdResizeAxisShape(float2 rel, float L, float axisAngle)
 {
     float ca = cos(-axisAngle);
@@ -328,7 +338,7 @@ float sdResizeAxisShape(float2 rel, float L, float axisAngle)
     return smin(dShaft, dHead, 0.038 * L);
 }
 
-// 7: Precision rounded crosshair (hotspot at (0,0))
+// 7: Precision rounded crosshair
 float sdCrossShape(float2 rel, float L)
 {
     float arm = 0.46 * L;
@@ -354,6 +364,30 @@ float sdMoveAllShape(float2 rel, float L)
     return smin(dShaft, dHead, 0.030 * L);
 }
 
+// 9: AppStarting (arrow + sleek orbiting liquid spinner arc beside lower-right)
+float sdAppStartingShape(float2 rel, float L, float rHead, float angle, float morph, float curveSpin, int cursorStyle, float timeSec)
+{
+    float dArrow = sdArrowShape(rel, L, rHead, angle, morph, curveSpin, cursorStyle);
+    float spinVis = 1.0 - smoothstep(0.10, 0.65, morph);
+    if (spinVis <= 0.01) return dArrow;
+
+    float2 spinCenter = (cursorStyle >= 2) ? float2(0.58 * L, 0.50 * L) : float2(0.78 * L, 0.56 * L);
+    float spinA = timeSec * 5.4;
+    float halfSpan = 1.35 + 0.45 * sin(timeSec * 2.6);
+    float dSpin = sdArcRing(rel - spinCenter, spinA, halfSpan, 0.21 * L * spinVis, 0.048 * L * spinVis);
+    return min(dArrow, dSpin);
+}
+
+// 10: Wait (smooth rotating luminous liquid crescent ring centered at hotspot)
+float sdWaitShape(float2 rel, float L, float timeSec)
+{
+    float spinA = timeSec * 5.0;
+    float halfSpan = 1.35 + 0.55 * sin(timeSec * 2.5);
+    float dArc1 = sdArcRing(rel, spinA, halfSpan, 0.36 * L, 0.068 * L);
+    float dDot  = length(rel) - 0.075 * L;
+    return min(dArc1, dDot);
+}
+
 bool IsResizeShape(int s)
 {
     return (s >= 3 && s <= 6);
@@ -375,12 +409,17 @@ float LerpSymmetricAxis(float a, float b, float t)
     return a + d * t;
 }
 
-float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrowAngle, float morph, float curveSpin, int cursorStyle)
+float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrowAngle, float morph, float curveSpin, int cursorStyle, float timeSec)
 {
     [branch]
     if (shapeId == 0)
     {
         return sdArrowShape(rel, L, rHead, arrowAngle, morph, curveSpin, cursorStyle);
+    }
+    [branch]
+    if (shapeId == 9)
+    {
+        return sdAppStartingShape(rel, L, rHead, arrowAngle, morph, curveSpin, cursorStyle, timeSec);
     }
 
     float dRest = 1e6;
@@ -394,7 +433,8 @@ float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrow
     case 5:
     case 6:  dRest = sdResizeAxisShape(rel, L, ResizeAxisAngle(shapeId)); break;
     case 7:  dRest = sdCrossShape(rel, L); break;
-    default: dRest = sdMoveAllShape(rel, L); break;
+    case 8:  dRest = sdMoveAllShape(rel, L); break;
+    default: dRest = sdWaitShape(rel, L, timeSec); break;
     }
 
     [branch]
@@ -417,7 +457,8 @@ float EvalUnifiedCursorSDF(
     int currShape,
     float shapeBlend,
     float curveSpin,
-    int cursorStyle)
+    int cursorStyle,
+    float timeSec)
 {
     [branch]
     if (prevShape != currShape && shapeBlend > 0.001 && shapeBlend < 0.999 &&
@@ -435,14 +476,12 @@ float EvalUnifiedCursorSDF(
     int singleId = (shapeBlend <= 0.001) ? prevShape : currShape;
 
     float arrowCenterOff = (cursorStyle >= 2) ? 0.0 : 1.0;
-    float2 cPrev = (prevShape == 0) ? float2(0.18 * L, 0.36 * L) * arrowCenterOff
-                                    : ((prevShape == 1) ? float2(0.14 * L, 0.44 * L) : float2(0.0, 0.0));
-    float2 cCurr = (currShape == 0) ? float2(0.18 * L, 0.36 * L) * arrowCenterOff
-                                    : ((currShape == 1) ? float2(0.14 * L, 0.44 * L) : float2(0.0, 0.0));
+    float2 cPrev = (prevShape == 0 || prevShape == 9) ? float2(0.18 * L, 0.36 * L) * arrowCenterOff
+                                                      : ((prevShape == 1) ? float2(0.14 * L, 0.44 * L) : float2(0.0, 0.0));
+    float2 cCurr = (currShape == 0 || currShape == 9) ? float2(0.18 * L, 0.36 * L) * arrowCenterOff
+                                                      : ((currShape == 1) ? float2(0.14 * L, 0.44 * L) : float2(0.0, 0.0));
     float2 centerShift = (cCurr - cPrev);
 
-    // Evaluate 1 pass (steady shape) or 2 passes (cross-shape morph) in a single [loop]
-    // so FXC emits only ONE copy of the shape switch instead of 4x inlined copies!
     int passCount = doBlend ? 2 : 1;
     float dRes[2] = { 1e6, 1e6 };
     [loop]
@@ -454,7 +493,7 @@ float EvalUnifiedCursorSDF(
         {
             pEval = (k == 0) ? (rel - centerShift * shapeBlend) : (rel + centerShift * (1.0 - shapeBlend));
         }
-        dRes[k] = EvalSingleShape(sid, pEval, L, rHead, arrowAngle, morph, curveSpin, cursorStyle);
+        dRes[k] = EvalSingleShape(sid, pEval, L, rHead, arrowAngle, morph, curveSpin, cursorStyle, timeSec);
     }
 
     if (!doBlend) return dRes[0];
@@ -493,23 +532,24 @@ float4 PSMain(VSOut inp) : SV_TARGET
 
     int cursorStyle = (int)round(variantParams.x);
     int trailStyle  = (int)round(variantParams.y);
+    float timeSec   = variantParams.z;
 
     float ca = cos(angle);
     float sa = sin(angle);
     float2 fwd = float2(ca, sa);
 
     float arrowCenterStyle = (cursorStyle >= 2) ? 0.0 : 1.0;
-    float prevIsArrow = (prevShape == 0) ? arrowCenterStyle : 0.0;
-    float currIsArrow = (currShape == 0) ? arrowCenterStyle : 0.0;
+    float prevIsArrow = (prevShape == 0 || prevShape == 9) ? arrowCenterStyle : 0.0;
+    float currIsArrow = (currShape == 0 || currShape == 9) ? arrowCenterStyle : 0.0;
     float arrowFactor = lerp(prevIsArrow, currIsArrow, shapeBlend);
 
     // ---------------------------------------------------------
-    // 1. Evaluate unified cursor SDF + offset shadow SDF in a single [loop] (only 1 copy in bytecode!)
+    // 1. Evaluate unified cursor SDF + offset shadow SDF in a single [loop]
     // ---------------------------------------------------------
     float dCursor = 1e6;
     float dShadow = 1e6;
     float2 rel = pix - head;
-    float maxCursorR = cursorSize * 1.45 + 10.0 * dpi;
+    float maxCursorR = cursorSize * 1.55 + 10.0 * dpi;
     bool nearHead = (showCursor > 0.5) && (dot(rel, rel) <= maxCursorR * maxCursorR);
     float cursorPresence = nearHead ? (1.0 - smoothstep(0.08, 0.85, morph)) : 0.0;
     float rimPresence    = nearHead ? (1.0 - smoothstep(0.04, 0.62, morph)) : 0.0;
@@ -526,22 +566,23 @@ float4 PSMain(VSOut inp) : SV_TARGET
             float2 pRel = (p == 0) ? rel : (rel - shadowOff);
             sdfOut[p] = EvalUnifiedCursorSDF(
                 pRel, cursorSize, rHead, angle, morph,
-                prevShape, currShape, shapeBlend, curveSpin, cursorStyle);
+                prevShape, currShape, shapeBlend, curveSpin, cursorStyle, timeSec);
         }
         dCursor = sdfOut[0];
         dShadow = sdfOut[1];
     }
 
     // ---------------------------------------------------------
-    // 2. Evaluate tapered comet / neon / osu beads trail field (skip outside trailBounds!)
+    // 2. Evaluate tapered comet / neon / osu beads / fluid vortex trail field
     // ---------------------------------------------------------
     float trailCoreAlpha = 0.0;
     float trailGlowAlpha = 0.0;
     float dTrailNear = 1e6;
     float trailNearAlpha = 0.0;
+    float fluidPhase = 0.0;
 
     float aaTrail = max(0.85, 0.95 * dpi);
-    float glowScale = (trailStyle == 1) ? 2.15 : ((trailStyle == 3) ? 0.85 : 1.35);
+    float glowScale = (trailStyle == 1) ? 2.15 : ((trailStyle == 4) ? 2.35 : ((trailStyle == 3) ? 0.85 : 1.35));
     float glowRadius = max(3.6 * dpi, rHead * glowScale);
 
     float headInset = (showCursor > 0.5)
@@ -562,7 +603,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
         if (trailStyle == 2)
         {
             // Style 2: osu! cursor-trail glowing orb beads along spline
-            int nBeads = min(trailCount, 48);
+            int nBeads = min(trailCount, 128);
             [loop]
             for (int i = 0; i < nBeads; ++i)
             {
@@ -589,8 +630,9 @@ float4 PSMain(VSOut inp) : SV_TARGET
         }
         else
         {
-            // Styles 0 (Comet), 1 (Neon), 3 (Minimal): smooth tapered Catmull-Rom ribbon
-            int segCount = min(trailCount - 1, 47);
+            // Styles 0 (Comet), 1 (Neon), 3 (Minimal), 4 (Fluid Iridescent Vortex)
+            int segCount = min(trailCount - 1, 127);
+            float invSeg = 1.0 / max((float)segCount, 1.0);
             [loop]
             for (int i = 0; i < segCount; ++i)
             {
@@ -607,7 +649,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
                     nB.xy -= fwd * (headInset * 0.35);
                 }
 
-                float maxR = max(nA.z, nB.z) + glowRadius + aaTrail;
+                float fluidPad = (trailStyle == 4) ? (rHead * 0.45) : 0.0;
+                float maxR = max(nA.z, nB.z) + glowRadius + aaTrail + fluidPad;
                 float2 segMin = min(nA.xy, nB.xy) - maxR;
                 float2 segMax = max(nA.xy, nB.xy) + maxR;
 
@@ -616,12 +659,28 @@ float4 PSMain(VSOut inp) : SV_TARGET
 
                 float2 ba = nB.xy - nA.xy;
                 float2 pa = pix - nA.xy;
-                float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-5));
+                float baLenSq = max(dot(ba, ba), 1e-5);
+                float h = saturate(dot(pa, ba) / baLenSq);
 
                 float rSeg = lerp(nA.z, nB.z, h);
                 float aSeg = lerp(nA.w, nB.w, h);
-                float dSeg = length(pa - ba * h) - rSeg;
+                float2 perpVec = pa - ba * h;
+                float dRaw = length(perpVec);
 
+                if (trailStyle == 4)
+                {
+                    // Analytical fluid curl-ripple along ribbon + iridescent phase
+                    float sArc = ((float)i + h) * invSeg;
+                    float wave = sin(sArc * 16.0 - timeSec * 7.5 + dRaw * 0.14 / max(dpi, 0.5));
+                    rSeg *= (1.0 + 0.24 * wave * (1.0 - sArc * 0.35));
+                    float candidateCov = (1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dRaw - rSeg)) * aSeg;
+                    if (candidateCov >= trailCoreAlpha)
+                    {
+                        fluidPhase = sArc * 5.2 - timeSec * 2.8 + wave * 0.65;
+                    }
+                }
+
+                float dSeg = dRaw - rSeg;
                 float cov = 1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dSeg);
                 trailCoreAlpha = max(trailCoreAlpha, cov * aSeg);
 
@@ -657,20 +716,29 @@ float4 PSMain(VSOut inp) : SV_TARGET
 
     float bodyA = saturate(max(trailBodyA, cursorBodyA));
 
+    float3 dynamicTrailCore = trailCoreColor.rgb;
+    float3 dynamicTrailEdge = trailEdgeColor.rgb;
+    if (trailStyle == 4)
+    {
+        float3 irid = 0.56 + 0.44 * cos(fluidPhase + float3(0.0, 2.094, 4.188));
+        dynamicTrailCore = lerp(trailCoreColor.rgb, irid, 0.78);
+        dynamicTrailEdge = lerp(trailEdgeColor.rgb, saturate(irid * 1.15), 0.85);
+    }
+
     float gradT = saturate((rel.y + cursorSize * 0.35) / max(cursorSize * 1.1, 1.0));
     float3 restGradRGB = saturate(lerp(arrowFillColor.rgb * 1.04, arrowFillColor.rgb * 0.91, gradT));
     float colorMix = saturate(cursorCov * cursorPresence);
-    float3 bodyRGB = lerp(trailCoreColor.rgb, restGradRGB, colorMix);
+    float3 bodyRGB = lerp(dynamicTrailCore, restGradRGB, colorMix);
 
     float3 outRGB = float3(0.0, 0.0, 0.0);
     float outA = 0.0;
 
-    // Layer A: Subtle trail outer contrast edge / luminous neon halo
-    float haloBoost = (trailStyle == 1) ? (0.58 + glowBoost * 0.95) : (0.38 + glowBoost * 0.85);
+    // Layer A: Subtle trail outer contrast edge / luminous neon or fluid halo
+    float haloBoost = (trailStyle == 1 || trailStyle == 4) ? (0.60 + glowBoost * 0.95) : (0.38 + glowBoost * 0.85);
     float trailHaloA = saturate(trailGlowAlpha * trailEdgeColor.a * haloBoost);
     if (trailHaloA > 0.0005)
     {
-        outRGB = trailEdgeColor.rgb * trailHaloA;
+        outRGB = dynamicTrailEdge * trailHaloA;
         outA = trailHaloA;
     }
 

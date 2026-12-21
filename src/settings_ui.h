@@ -13,6 +13,7 @@ struct SettingsCallbacks {
     std::function<void()> onOpenConfigFile;
     std::function<void()> onRestoreCursors;
     std::function<void(bool enabled)> onAutoStartChanged;
+    std::function<void()> onToggleUIAccess;
 };
 
 class SettingsUI {
@@ -26,10 +27,11 @@ public:
         bool enabled,
         const AppConfig& cfg,
         bool autoStart,
+        bool uiAccessActive,
         const SettingsCallbacks& callbacks);
 
     // Sync controls when config/enabled changes externally (hotkey, tray menu, config.json hot-reload)
-    void SyncFromState(bool enabled, const AppConfig& cfg, bool autoStart);
+    void SyncFromState(bool enabled, const AppConfig& cfg, bool autoStart, bool uiAccessActive);
 
     void Close();
     bool IsOpen() const { return hwnd_ != nullptr && IsWindow(hwnd_); }
@@ -60,6 +62,7 @@ private:
     AppConfig currentCfg_{};
     bool currentEnabled_ = true;
     bool currentAutoStart_ = false;
+    bool currentUIAccess_ = false;
     bool suppressEvents_ = false;
     COLORREF customColorSlots_[16]{};
 
@@ -86,12 +89,14 @@ private:
     SliderRow sldAutoHide_{};
     SliderRow sldTrailNodes_{};
 
-    HWND chkFollowDir_ = nullptr;
+    HWND chkPhysicsBlur_ = nullptr;
     HWND chkDirRecover_ = nullptr;
     HWND chkClickPulse_ = nullptr;
     HWND chkHideArrow_ = nullptr;
     HWND chkFullscreen_ = nullptr;
     HWND chkAutoStart_ = nullptr;
+    HWND chkHideTray_ = nullptr;
+    HWND btnUIAccess_ = nullptr;
 };
 
 } // namespace fc

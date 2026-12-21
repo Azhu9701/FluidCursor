@@ -17,7 +17,7 @@ namespace fc {
 // Overlay window descriptor created & owned strictly by the main UI message-pump thread
 struct MonitorWindowDesc {
     HMONITOR hMonitor = nullptr;
-    RECT bounds{};           // Physical virtual screen coordinates
+    RECT bounds{};           // Physical virtual screen coordinates (inset 1px on auto-hide taskbar edge if active)
     float dpiScale = 1.0f;
     float refreshHz = 60.0f; // Native display refresh rate (e.g. 160Hz, 240Hz, 60Hz)
     HWND hwnd = nullptr;     // Owned by main UI thread (never created/destroyed on render thread)
@@ -36,10 +36,6 @@ struct MonitorOverlay {
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcompVisual;
     HANDLE frameWaitable = nullptr;
 
-    // 2-frame dirty-rect history for zero-fullscreen-clear FLIP_SEQUENTIAL + Present1 partial updates
-    RECT prevDirty[2]{};
-    bool hasPrevDirty[2]{ false, false };
-    bool partialPresentOk = true;
     bool hasDrawnContent = false;
 };
 
@@ -98,15 +94,15 @@ private:
         float styleParams[4];
         float shapeState[4];
         float variantParams[4];
-
         float arrowFillColor[4];
         float arrowRimColor[4];
         float arrowShadowColor[4];
         float trailCoreColor[4];
         float trailEdgeColor[4];
-
         float trailNodes[MotionEngine::kMaxShaderTrailPoints][4];
     };
+
+    static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool CreateDeviceAndPipeline();
     bool AttachMonitor(const MonitorWindowDesc& desc);
@@ -120,14 +116,10 @@ private:
         const AppConfig& cfg,
         bool showArrow) const;
 
-    static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-
     Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1_;
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcompDevice_;
-
     Microsoft::WRL::ComPtr<ID3DBlob> vsBlob_;
     Microsoft::WRL::ComPtr<ID3DBlob> psBlob_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;

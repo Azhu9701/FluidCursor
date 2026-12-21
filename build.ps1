@@ -8,7 +8,6 @@ $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildDir = Join-Path $ProjectRoot "build"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
-# Locate Visual Studio vcvars64.bat via vswhere
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path $vswhere)) {
     throw "vswhere.exe not found. Please install Visual Studio 2022 with C++ Desktop Development workload."
@@ -29,7 +28,8 @@ $sources = @(
     "src\motion_engine.cpp",
     "src\d3d_renderer.cpp",
     "src\settings_ui.cpp",
-    "src\tray_ui.cpp"
+    "src\tray_ui.cpp",
+    "src\uiaccess_installer.cpp"
 )
 
 $outExe = Join-Path $BuildDir "FluidCursor.exe"
@@ -75,7 +75,6 @@ try {
     Pop-Location
 }
 
-# Copy default config.json alongside exe if missing
 $srcCfg = Join-Path $ProjectRoot "config.json"
 $dstCfg = Join-Path $BuildDir "config.json"
 if ((Test-Path $srcCfg) -and (-not (Test-Path $dstCfg))) {

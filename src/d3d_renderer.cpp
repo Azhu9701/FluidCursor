@@ -3,6 +3,7 @@
 
 #include <d3dcompiler.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
 #include <wincodec.h>
 #include <algorithm>
@@ -63,6 +64,37 @@ float QueryMonitorRefreshHz(HMONITOR hMon) {
     return 60.0f;
 }
 
+struct AutoHideTaskbarInfo {
+    bool enabled = false;
+    UINT edge = ABE_BOTTOM;
+    HMONITOR hMon = nullptr;
+};
+
+// Called ONLY on the main UI thread when building overlays (never on render thread).
+// Detects Windows auto-hide taskbar so we can leave 1px edge clearance and never obstruct
+// the hidden taskbar's edge-hover pop-out trigger when another app is maximized!
+AutoHideTaskbarInfo QueryAutoHideTaskbar() {
+    AutoHideTaskbarInfo info{};
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    UINT_PTR state = SHAppBarMessage(ABM_GETSTATE, &abd);
+    if ((state & ABS_AUTOHIDE) == 0) {
+        return info;
+    }
+    info.enabled = true;
+    abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) {
+        info.edge = abd.uEdge;
+        if (abd.hWnd) {
+            info.hMon = MonitorFromWindow(abd.hWnd, MONITOR_DEFAULTTONEAREST);
+        } else {
+            POINT c{ (abd.rc.left + abd.rc.right) / 2, (abd.rc.top + abd.rc.bottom) / 2 };
+            info.hMon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+        }
+    }
+    return info;
+}
+
 RECT ClampRectToSize(RECT r, LONG width, LONG height) {
     RECT out{};
     out.left   = std::clamp(r.left,   0L, width);
@@ -74,17 +106,6 @@ RECT ClampRectToSize(RECT r, LONG width, LONG height) {
 
 bool IsValidRect(const RECT& r) {
     return (r.right > r.left) && (r.bottom > r.top);
-}
-
-RECT UnionRects(const RECT& a, bool hasA, const RECT& b, bool hasB) {
-    if (!hasA) return b;
-    if (!hasB) return a;
-    RECT u{};
-    u.left   = std::min(a.left,   b.left);
-    u.top    = std::min(a.top,    b.top);
-    u.right  = std::max(a.right,  b.right);
-    u.bottom = std::max(a.bottom, b.bottom);
-    return u;
 }
 
 bool SaveBGRA32ToPng(const std::wstring& path, UINT width, UINT height, const std::vector<uint8_t>& bgra) {
@@ -182,11 +203,11 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
         },
         reinterpret_cast<LPARAM>(&found));
 
+    const AutoHideTaskbarInfo autoHideTb = QueryAutoHideTaskbar();
+
     std::vector<MonitorWindowDesc> result;
     result.reserve(found.size());
 
-    // If installed with signed uiAccess="true" manifest, place overlays in ZBID_UIACCESS
-    // so they smoothly render ABOVE Taskbar, Start Menu, Control Center, and OpenWith.exe!
     CreateWindowInBandFn createInBand = nullptr;
     if (CurrentProcessHasUIAccess()) {
         HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
@@ -205,7 +226,20 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
                           WS_EX_TOOLWINDOW |
                           WS_EX_NOACTIVATE;
 
-    for (const auto& entry : found) {
+    for (auto entry : found) {
+        // When Windows auto-hide taskbar is enabled, leave a 1px clearance along the hidden
+        // taskbar edge so Shell's RudeWindowManager NEVER classifies FluidCursorOverlay as
+        // a fullscreen window and the 1px taskbar unhide hover trigger works 100% reliably!
+        if (autoHideTb.enabled && (autoHideTb.hMon == nullptr || autoHideTb.hMon == entry.hMon)) {
+            switch (autoHideTb.edge) {
+            case ABE_TOP:    entry.rect.top    += 1; break;
+            case ABE_LEFT:   entry.rect.left   += 1; break;
+            case ABE_RIGHT:  entry.rect.right  -= 1; break;
+            case ABE_BOTTOM:
+            default:         entry.rect.bottom -= 1; break;
+            }
+        }
+
         const int width = entry.rect.right - entry.rect.left;
         const int height = entry.rect.bottom - entry.rect.top;
         if (width <= 0 || height <= 0) continue;
@@ -232,6 +266,11 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
         }
         if (!hwnd) continue;
 
+        // Explicitly tell Windows Explorer's RudeWindowManager NOT to treat this transparent
+        // overlay as a fullscreen app (prevents blocking auto-hide taskbar & notifications!).
+        SetPropW(hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+
+        // Required for WS_EX_LAYERED windows so DWM composites the DirectComposition visual at full alpha
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetWindowPos(
@@ -265,6 +304,7 @@ void D3DRenderer::RefreshOverlayTopmost(const std::vector<MonitorWindowDesc>& wi
 void D3DRenderer::DestroyOverlayWindows(std::vector<MonitorWindowDesc>& windows) {
     for (auto& w : windows) {
         if (w.hwnd && IsWindow(w.hwnd)) {
+            RemovePropW(w.hwnd, L"NonRudeHWND");
             DestroyWindow(w.hwnd);
         }
         w.hwnd = nullptr;
@@ -285,7 +325,6 @@ void D3DRenderer::Shutdown() {
     ps_.Reset();
     vs_.Reset();
     dcompDevice_.Reset();
-    context1_.Reset();
     context_.Reset();
     device_.Reset();
     dxgiFactory_.Reset();
@@ -331,10 +370,6 @@ bool D3DRenderer::CreateDeviceAndPipeline() {
         if (FAILED(hr)) return false;
     }
 
-    // Query ID3D11DeviceContext1 for partial dirty-rect ClearView (avoids 4K full-screen clear bandwidth!)
-    context_.As(&context1_);
-
-    // Limit GPU frame queue depth to 1 so low-end GPUs NEVER build up lag-then-catch-up backlogs!
     ComPtr<IDXGIDevice1> dxgiDevice1;
     if (SUCCEEDED(device_.As(&dxgiDevice1))) {
         dxgiDevice1->SetMaximumFrameLatency(1);
@@ -347,7 +382,6 @@ bool D3DRenderer::CreateDeviceAndPipeline() {
     hr = DCompositionCreateDevice(dxgiDevice.Get(), IID_PPV_ARGS(&dcompDevice_));
     if (FAILED(hr)) return false;
 
-    // Compile embedded HLSL shaders ONCE and cache DXBC bytecode across device-lost resets
     if (!vsBlob_ || !psBlob_) {
         ComPtr<ID3DBlob> errBlob;
         UINT compileFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
@@ -421,7 +455,6 @@ bool D3DRenderer::CreateDeviceAndPipeline() {
     hr = device_->CreateBlendState(&bd, &blendState_);
     if (FAILED(hr)) return false;
 
-    // Enable hardware Scissor clipping so OBB corners extending outside dirty rect / viewport are clipped free
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
@@ -465,9 +498,10 @@ bool D3DRenderer::AttachMonitor(const MonitorWindowDesc& desc) {
     ov.refreshHz = desc.refreshHz;
     ov.hwnd = desc.hwnd;
 
-    // FLIP_SEQUENTIAL + FRAME_LATENCY_WAITABLE_OBJECT enables:
-    //  1) Present1 partial dirty-rect composition (DWM only blends the tiny cursor/trail region)
-    //  2) Waitable 1-frame backpressure (low-end GPUs never queue multi-frame lag!)
+    // FLIP_DISCARD + full-surface GPU Fast Clear (ClearRenderTargetView) + FRAME_LATENCY_WAITABLE_OBJECT:
+    //  1) Guarantees 100% of pixels outside our tight OBB cursor/trail are ALWAYS transparent (0,0,0,0),
+    //     eliminating FLIP_SEQUENTIAL + Present1 dirty-rect black-screen / "eraser" corruption on any GPU driver!
+    //  2) Preserves strict 1-frame low-end GPU backpressure, OBB pixel reduction, and 0% idle GPU sleep!
     DXGI_SWAP_CHAIN_DESC1 scDesc{};
     scDesc.Width = static_cast<UINT>(width);
     scDesc.Height = static_cast<UINT>(height);
@@ -475,7 +509,7 @@ bool D3DRenderer::AttachMonitor(const MonitorWindowDesc& desc) {
     scDesc.SampleDesc.Count = 1;
     scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scDesc.BufferCount = 2;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
     scDesc.Scaling = DXGI_SCALING_STRETCH;
     scDesc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -534,19 +568,13 @@ bool D3DRenderer::AttachMonitor(const MonitorWindowDesc& desc) {
         return false;
     }
 
-    // Clear BOTH flip-chain buffers once during setup so everything outside future dirty rects
-    // is guaranteed 100% transparent (0,0,0,0) for the lifetime of this swapchain!
+    // Present an initial 100% transparent frame so DWM immediately binds a clean alpha=0 surface
     const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int i = 0; i < 2; ++i) {
-        if (ov.frameWaitable) WaitForSingleObject(ov.frameWaitable, 16);
-        context_->ClearRenderTargetView(ov.rtv.Get(), clearColor);
-        ov.swapChain->Present(0, 0);
-    }
+    if (ov.frameWaitable) WaitForSingleObject(ov.frameWaitable, 16);
+    context_->ClearRenderTargetView(ov.rtv.Get(), clearColor);
+    ov.swapChain->Present(0, 0);
     dcompDevice_->Commit();
 
-    ov.partialPresentOk = (context1_ != nullptr);
-    ov.hasPrevDirty[0] = false;
-    ov.hasPrevDirty[1] = false;
     ov.hasDrawnContent = false;
 
     monitors_.push_back(std::move(ov));
@@ -595,7 +623,6 @@ void D3DRenderer::FillConstantBuffer(
     cb.viewportOriginSize[2] = width;
     cb.viewportOriginSize[3] = height;
 
-    // Pass tight OBB/AABB quad corners in local monitor pixel space
     bool hasCustomCorners = (std::abs(snap.quadCorners[1][0] - snap.quadCorners[0][0]) > 0.5f ||
                              std::abs(snap.quadCorners[2][1] - snap.quadCorners[0][1]) > 0.5f ||
                              std::abs(snap.quadCorners[1][1] - snap.quadCorners[0][1]) > 0.5f);
@@ -640,6 +667,7 @@ void D3DRenderer::FillConstantBuffer(
     if (cfg.trailStyle == TrailStyle::Minimal) widthMult = 0.62f;
     else if (cfg.trailStyle == TrailStyle::Neon) widthMult = 1.08f;
     else if (cfg.trailStyle == TrailStyle::Beads) widthMult = 0.92f;
+    else if (cfg.trailStyle == TrailStyle::Fluid) widthMult = 1.12f;
 
     cb.geomParams[0] = cfg.arrowSize * snap.dpiScale;
     cb.geomParams[1] = (cfg.trailWidth * 0.5f * widthMult) * snap.dpiScale;
@@ -665,7 +693,7 @@ void D3DRenderer::FillConstantBuffer(
 
     cb.variantParams[0] = static_cast<float>(static_cast<int>(cfg.cursorStyle));
     cb.variantParams[1] = static_cast<float>(static_cast<int>(cfg.trailStyle));
-    cb.variantParams[2] = 0.0f;
+    cb.variantParams[2] = snap.timeSec;
     cb.variantParams[3] = 0.0f;
 
     cb.arrowFillColor[0] = theme.arrowFill.r;
@@ -730,13 +758,10 @@ bool D3DRenderer::RenderFrame(
             (snap.maxX > originX) && (snap.minX < originX + width) &&
             (snap.maxY > originY) && (snap.minY < originY + height);
 
-        const bool hadHistory = m.hasPrevDirty[0] || m.hasPrevDirty[1] || m.hasDrawnContent;
-        if (!overlaps && !hadHistory) {
+        if (!overlaps && !m.hasDrawnContent) {
             continue;
         }
 
-        // Waitable 1-frame backpressure: on low-end GPUs, if the GPU/DWM hasn't retired the last
-        // frame yet, skip intermediate motion frames instead of building up a lag queue!
         if (m.frameWaitable) {
             DWORD waitMs = forceSubmit ? 10 : 1;
             if (WaitForSingleObject(m.frameWaitable, waitMs) == WAIT_TIMEOUT && !forceSubmit) {
@@ -757,21 +782,11 @@ bool D3DRenderer::RenderFrame(
             }
         }
 
-        RECT histUnion = UnionRects(m.prevDirty[0], m.hasPrevDirty[0], m.prevDirty[1], m.hasPrevDirty[1]);
-        bool hasHistRect = m.hasPrevDirty[0] || m.hasPrevDirty[1];
-        RECT dirtyRect = UnionRects(histUnion, hasHistRect, currRect, overlaps);
-        dirtyRect = ClampRectToSize(dirtyRect, widthL, heightL);
-        const bool usePartial = m.partialPresentOk && context1_ && IsValidRect(dirtyRect);
+        // 1. Hardware Fast Clear the full swapchain backbuffer to 100% transparent (0,0,0,0)
+        //    (Eliminates any partial-clear / driver black-screen "eraser" artifacts across all GPUs!)
+        context_->ClearRenderTargetView(m.rtv.Get(), clearColor);
 
-        // 1. Clear ONLY the tiny dirty region (instead of burning 4K full-screen clear bandwidth!)
-        if (usePartial) {
-            D3D11_RECT d3dDirty{ dirtyRect.left, dirtyRect.top, dirtyRect.right, dirtyRect.bottom };
-            context1_->ClearView(m.rtv.Get(), clearColor, &d3dDirty, 1);
-        } else {
-            context_->ClearRenderTargetView(m.rtv.Get(), clearColor);
-        }
-
-        // 2. Draw tight OBB quad inside hardware-scissored dirty region
+        // 2. Draw tight OBB quad inside hardware-scissored bounds
         if (overlaps) {
             ID3D11RenderTargetView* rtvs[] = { m.rtv.Get() };
             context_->OMSetRenderTargets(1, rtvs, nullptr);
@@ -805,36 +820,16 @@ bool D3DRenderer::RenderFrame(
             context_->Draw(4, 0);
         }
 
-        // 3. Partial Present1 (DWM only re-composites `dirtyRect` instead of the whole desktop!)
-        HRESULT hr = S_OK;
-        if (usePartial) {
-            DXGI_PRESENT_PARAMETERS pp{};
-            pp.DirtyRectsCount = 1;
-            pp.pDirtyRects = &dirtyRect;
-            hr = m.swapChain->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &pp);
-            if (hr == E_INVALIDARG || hr == DXGI_ERROR_INVALID_CALL) {
-                m.partialPresentOk = false;
-                hr = m.swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-            }
-        } else {
-            hr = m.swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        }
-
+        // 3. Present clean full frame via FLIP_DISCARD (non-blocking)
+        HRESULT hr = m.swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             deviceLost_ = true;
             return false;
         }
         if (SUCCEEDED(hr)) {
-            m.prevDirty[1] = m.prevDirty[0];
-            m.hasPrevDirty[1] = m.hasPrevDirty[0];
-            m.prevDirty[0] = currRect;
-            m.hasPrevDirty[0] = overlaps;
-            m.hasDrawnContent = m.hasPrevDirty[0] || m.hasPrevDirty[1];
+            m.hasDrawnContent = overlaps;
             anyPresented = true;
         } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-            // Preserve expanded dirty region so next frame clears everything cleanly
-            m.prevDirty[0] = UnionRects(m.prevDirty[0], m.hasPrevDirty[0], dirtyRect, IsValidRect(dirtyRect));
-            m.hasPrevDirty[0] = IsValidRect(m.prevDirty[0]);
             m.hasDrawnContent = true;
             anySkippedForBackpressure = true;
         }
@@ -883,7 +878,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
     const UINT cellW = 320;
     const UINT cellH = 220;
     const UINT cols = 4;
-    const UINT rows = 4;
+    const UINT rows = 5;
     const UINT totalW = cellW * cols;
     const UINT totalH = cellH * rows;
 
@@ -931,7 +926,8 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
         { ThemePreset::Mist,     CursorStyle::Skydive, TrailStyle::Comet, 17,  18,  21,  "#DCE4F0", "#7EC8FF" },
         { ThemePreset::Skydive,  CursorStyle::Classic, TrailStyle::Neon,  16,  20,  28,  "#DCE4F0", "#7EC8FF" },
         { ThemePreset::Custom,   CursorStyle::Osu,     TrailStyle::Beads, 18,  15,  26,  "#FFE8F5", "#FF66B2" },
-        { ThemePreset::Obsidian, CursorStyle::Dot,     TrailStyle::Comet, 246, 248, 251, "#DCE4F0", "#7EC8FF" }
+        { ThemePreset::Obsidian, CursorStyle::Dot,     TrailStyle::Comet, 246, 248, 251, "#DCE4F0", "#7EC8FF" },
+        { ThemePreset::Skydive,  CursorStyle::Skydive, TrailStyle::Fluid, 14,  15,  24,  "#DCE4F0", "#7EC8FF" }
     };
 
     const float morphStages[cols] = { 0.0f, 0.35f, 0.72f, 1.0f };
@@ -952,6 +948,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
 
             MotionSnapshot snap{};
             snap.dpiScale = dpi;
+            snap.timeSec = 1.85f;
             snap.headX = cx;
             snap.headY = cy;
             snap.morph = m;
@@ -960,7 +957,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
             snap.curveSpin = (r == 0 && c == 1) ? 0.85f : ((r == 1 && c == 1) ? -0.85f : 0.0f);
 
             const float travelAngle = -0.35f;
-            float orientBlend = std::clamp((m - 0.02f) / 0.34f, 0.0f, 1.0f);
+            float orientBlend = std::clamp((m - 0.14f) / 0.42f, 0.0f, 1.0f);
             orientBlend = orientBlend * orientBlend * (3.0f - 2.0f * orientBlend);
             float delta = travelAngle - MotionEngine::kRestAngleRad;
             while (delta > 3.14159265f) delta -= 6.2831853f;
@@ -970,7 +967,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
             if (m > 0.05f) {
                 const float trailLen = (c == 1) ? 75.0f : (c == 2 ? 150.0f : 210.0f);
                 const float headR = (cfg.trailWidth * 0.5f) * dpi;
-                const int N = (cfg.trailStyle == TrailStyle::Beads) ? 14 : 28;
+                const int N = (cfg.trailStyle == TrailStyle::Beads) ? 14 : 64;
                 for (int i = 0; i < N; ++i) {
                     float frac = static_cast<float>(i) / static_cast<float>(N - 1);
                     float u = 1.0f - frac;
@@ -1055,10 +1052,11 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
 bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const AppConfig& baseCfg) {
     if (!device_ || !context_) return false;
 
+    // 11 unified shapes + 1 cross-morph transition = 12 cells (6x2 grid)
     const UINT cellW = 240;
     const UINT cellH = 220;
-    const UINT cols = 5;
-    const UINT rows = 4;
+    const UINT cols = 6;
+    const UINT rows = 2;
     const UINT totalW = cellW * cols;
     const UINT totalH = cellH * rows;
 
@@ -1089,118 +1087,85 @@ bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const App
     context_->OMSetRenderTargets(1, rtvs, nullptr);
     context_->ClearRenderTargetView(rtv.Get(), clearZero);
 
-    D3D11_VIEWPORT vp{ 0, 0, static_cast<float>(totalW), static_cast<float>(totalH), 0, 1 };
+    D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(totalW), static_cast<float>(totalH), 0.0f, 1.0f };
     context_->RSSetViewports(1, &vp);
     D3D11_RECT scAll{ 0, 0, static_cast<LONG>(totalW), static_cast<LONG>(totalH) };
     context_->RSSetScissorRects(1, &scAll);
 
-    struct CellSpec {
-        ThemePreset preset;
-        CursorStyle cStyle;
-        uint8_t bgR, bgG, bgB;
-        int prevShape, currShape;
-        float blend;
+    AppConfig cfg = baseCfg;
+    cfg.preset = ThemePreset::Skydive;
+    cfg.cursorStyle = CursorStyle::Skydive;
+    cfg.arrowSize = 26.0f;
+
+    struct CellSpec { int prevS; int currS; float blend; };
+    const CellSpec cells[12] = {
+        { 0, 0, 1.0f }, { 1, 1, 1.0f }, { 2, 2, 1.0f }, { 3, 3, 1.0f }, { 4, 4, 1.0f }, { 5, 5, 1.0f },
+        { 6, 6, 1.0f }, { 7, 7, 1.0f }, { 8, 8, 1.0f }, { 9, 9, 1.0f }, { 10, 10, 1.0f }, { 0, 1, 0.50f }
     };
 
-    const CellSpec grid[rows][cols] = {
-        {
-            { ThemePreset::Mist,    CursorStyle::Skydive, 17, 18, 21, 0, 0, 1.0f },
-            { ThemePreset::Mist,    CursorStyle::Skydive, 17, 18, 21, 1, 1, 1.0f },
-            { ThemePreset::Mist,    CursorStyle::Skydive, 17, 18, 21, 2, 2, 1.0f },
-            { ThemePreset::Mist,    CursorStyle::Skydive, 17, 18, 21, 3, 3, 1.0f },
-            { ThemePreset::Mist,    CursorStyle::Skydive, 17, 18, 21, 4, 4, 1.0f },
-        },
-        {
-            { ThemePreset::Mist,     CursorStyle::Skydive, 246, 248, 251, 5, 5, 1.0f },
-            { ThemePreset::Mist,     CursorStyle::Skydive, 246, 248, 251, 6, 6, 1.0f },
-            { ThemePreset::Mist,     CursorStyle::Skydive, 246, 248, 251, 7, 7, 1.0f },
-            { ThemePreset::Mist,     CursorStyle::Skydive, 246, 248, 251, 8, 8, 1.0f },
-            { ThemePreset::Obsidian, CursorStyle::Skydive, 246, 248, 251, 1, 1, 1.0f },
-        },
-        {
-            { ThemePreset::Skydive, CursorStyle::Skydive, 15, 20, 29, 0, 1, 0.00f },
-            { ThemePreset::Skydive, CursorStyle::Skydive, 15, 20, 29, 0, 1, 0.35f },
-            { ThemePreset::Skydive, CursorStyle::Skydive, 15, 20, 29, 0, 1, 0.70f },
-            { ThemePreset::Skydive, CursorStyle::Skydive, 15, 20, 29, 0, 2, 0.50f },
-            { ThemePreset::Skydive, CursorStyle::Skydive, 15, 20, 29, 3, 5, 0.50f },
-        },
-        {
-            // Row 3: Showcase all 4 Custom Cursor Styles + Custom Pink/Cyan HEX Theme!
-            { ThemePreset::Skydive, CursorStyle::Skydive, 15, 20, 29, 0, 0, 1.0f },
-            { ThemePreset::Skydive, CursorStyle::Classic, 15, 20, 29, 0, 0, 1.0f },
-            { ThemePreset::Custom,  CursorStyle::Osu,     18, 15, 26, 0, 0, 1.0f },
-            { ThemePreset::Custom,  CursorStyle::Dot,     18, 15, 26, 0, 0, 1.0f },
-            { ThemePreset::Custom,  CursorStyle::Classic, 246, 248, 251, 0, 0, 1.0f },
+    for (UINT idx = 0; idx < 12; ++idx) {
+        UINT r = idx / cols;
+        UINT c = idx % cols;
+        float cx = static_cast<float>(c * cellW + cellW / 2);
+        float cy = static_cast<float>(r * cellH + cellH / 2);
+
+        MotionSnapshot snap{};
+        snap.dpiScale = 2.6f;
+        snap.timeSec = 1.25f;
+        snap.headX = cx;
+        snap.headY = cy;
+        snap.morph = 0.0f;
+        snap.arrowAngle = MotionEngine::kRestAngleRad;
+        snap.clickScale = 1.0f;
+        snap.masterOpacity = 1.0f;
+        snap.prevShape = cells[idx].prevS;
+        snap.currShape = cells[idx].currS;
+        snap.shapeBlend = cells[idx].blend;
+        snap.minX = static_cast<float>(c * cellW + 4);
+        snap.minY = static_cast<float>(r * cellH + 4);
+        snap.maxX = static_cast<float>((c + 1) * cellW - 4);
+        snap.maxY = static_cast<float>((r + 1) * cellH - 4);
+
+        FrameCBData cb{};
+        FillConstantBuffer(
+            cb, 0.0f, 0.0f,
+            static_cast<float>(totalW), static_cast<float>(totalH),
+            snap, cfg, true);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(frameCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, &cb, sizeof(cb));
+            context_->Unmap(frameCB_.Get(), 0);
         }
-    };
 
-    const float dpi = 3.2f;
-    for (UINT r = 0; r < rows; ++r) {
-        for (UINT c = 0; c < cols; ++c) {
-            const auto& sp = grid[r][c];
-            AppConfig cfg = baseCfg;
-            cfg.preset = sp.preset;
-            cfg.cursorStyle = sp.cStyle;
-            cfg.customColorHex = "#FFE8F5";
-            cfg.customAccentHex = "#FF66B2";
-
-            MotionSnapshot snap{};
-            snap.dpiScale = dpi;
-            bool isPointed = (sp.currShape == 1) || (sp.currShape == 0 && sp.cStyle != CursorStyle::Osu && sp.cStyle != CursorStyle::Dot);
-            snap.headX = static_cast<float>(c * cellW + cellW / 2);
-            snap.headY = static_cast<float>(r * cellH + cellH / 2 - (isPointed ? 24 : 0));
-            snap.morph = 0.0f;
-            snap.arrowAngle = MotionEngine::kRestAngleRad;
-            snap.clickScale = 1.0f;
-            snap.masterOpacity = 1.0f;
-            snap.prevShape = sp.prevShape;
-            snap.currShape = sp.currShape;
-            snap.shapeBlend = sp.blend;
-            snap.minX = static_cast<float>(c * cellW + 4);
-            snap.minY = static_cast<float>(r * cellH + 4);
-            snap.maxX = static_cast<float>((c + 1) * cellW - 4);
-            snap.maxY = static_cast<float>((r + 1) * cellH - 4);
-            snap.trailMinX = snap.minX; snap.trailMinY = snap.minY;
-            snap.trailMaxX = snap.maxX; snap.trailMaxY = snap.maxY;
-
-            FrameCBData cb{};
-            FillConstantBuffer(cb, 0, 0, static_cast<float>(totalW), static_cast<float>(totalH), snap, cfg, true);
-
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(context_->Map(frameCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                std::memcpy(mapped.pData, &cb, sizeof(cb));
-                context_->Unmap(frameCB_.Get(), 0);
-            }
-
-            ID3D11Buffer* cbs[] = { frameCB_.Get() };
-            context_->VSSetShader(vs_.Get(), nullptr, 0);
-            context_->VSSetConstantBuffers(0, 1, cbs);
-            context_->PSSetShader(ps_.Get(), nullptr, 0);
-            context_->PSSetConstantBuffers(0, 1, cbs);
-            float blendFactor[4] = { 0, 0, 0, 0 };
-            context_->OMSetBlendState(blendState_.Get(), blendFactor, 0xFFFFFFFF);
-            context_->RSSetState(rastState_.Get());
-            context_->IASetInputLayout(nullptr);
-            context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            context_->Draw(4, 0);
-        }
+        ID3D11Buffer* cbs[] = { frameCB_.Get() };
+        context_->VSSetShader(vs_.Get(), nullptr, 0);
+        context_->VSSetConstantBuffers(0, 1, cbs);
+        context_->PSSetShader(ps_.Get(), nullptr, 0);
+        context_->PSSetConstantBuffers(0, 1, cbs);
+        float blendFactor[4] = { 0, 0, 0, 0 };
+        context_->OMSetBlendState(blendState_.Get(), blendFactor, 0xFFFFFFFF);
+        context_->RSSetState(rastState_.Get());
+        context_->IASetInputLayout(nullptr);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        context_->Draw(4, 0);
     }
 
     context_->CopyResource(staging.Get(), rtTex.Get());
+
     D3D11_MAPPED_SUBRESOURCE readMap{};
     if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &readMap))) return false;
 
     std::vector<uint8_t> finalImg(totalW * totalH * 4, 255);
     const uint8_t* srcBytes = static_cast<const uint8_t*>(readMap.pData);
+
     for (UINT y = 0; y < totalH; ++y) {
-        UINT r = std::min(y / cellH, rows - 1);
         const uint8_t* rowSrc = srcBytes + y * readMap.RowPitch;
         for (UINT x = 0; x < totalW; ++x) {
-            UINT c = std::min(x / cellW, cols - 1);
             bool border = (x % cellW == 0) || (y % cellH == 0);
-            float bgB = border ? 75.0f : static_cast<float>(grid[r][c].bgB);
-            float bgG = border ? 80.0f : static_cast<float>(grid[r][c].bgG);
-            float bgR = border ? 90.0f : static_cast<float>(grid[r][c].bgR);
+            float bgB = border ? 55.0f : 22.0f;
+            float bgG = border ? 45.0f : 18.0f;
+            float bgR = border ? 40.0f : 14.0f;
 
             float sB = static_cast<float>(rowSrc[x * 4 + 0]);
             float sG = static_cast<float>(rowSrc[x * 4 + 1]);
@@ -1214,6 +1179,7 @@ bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const App
             finalImg[idx + 3] = 255;
         }
     }
+
     context_->Unmap(staging.Get(), 0);
     return SaveBGRA32ToPng(outPngPath, totalW, totalH, finalImg);
 }

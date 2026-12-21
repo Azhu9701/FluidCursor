@@ -4,6 +4,7 @@
 #include "d3d_renderer.h"
 #include "settings_ui.h"
 #include "tray_ui.h"
+#include "uiaccess_installer.h"
 
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='amd64' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -30,6 +31,7 @@ using namespace fc;
 constexpr UINT WM_APP_UPDATE_TRAY      = WM_APP + 20;
 constexpr UINT WM_APP_REFRESH_TOPMOST  = WM_APP + 21;
 constexpr UINT WM_APP_DESTROY_RETIRED  = WM_APP + 22;
+constexpr UINT WM_APP_OPEN_SETTINGS    = WM_APP + 23;
 
 struct PendingSample {
     float x;
@@ -68,11 +70,12 @@ public:
 
     int Run(HINSTANCE hInstance, const std::wstring& previewOutPath, const std::wstring& shapesOutPath, bool openSettingsOnStart) {
         hInstance_ = hInstance;
+        uiAccessActive_ = CursorGuard::IsCurrentProcessUIAccess();
         std::wstring cfgPath = GetExeDirectory() + L"\\config.json";
         configMgr_ = std::make_unique<ConfigManager>(cfgPath);
         configMgr_->Load();
 
-        // Offline GPU visual verification modes (no desktop overlay windows needed)
+        // Offline GPU visual verification modes
         if (!previewOutPath.empty() || !shapesOutPath.empty()) {
             D3DRenderer renderer;
             if (!renderer.InitializeDeviceOnly()) return 2;
@@ -87,28 +90,22 @@ public:
             return ok ? 0 : 3;
         }
 
-        // Single-instance check (if already running and --settings passed, focus existing settings!)
+        // Single-instance check: re-launching FluidCursor.exe when already running focuses/opens Settings!
+        // (Acts as a zero-friction safety hatch if the user enabled "Hide Tray Icon".)
         HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\FluidCursor_SingleInstance_Mutex");
         if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
             if (mutex) CloseHandle(mutex);
-            if (openSettingsOnStart) {
-                if (HWND existing = FindWindowW(L"FluidCursorHostWindowClass", nullptr)) {
-                    PostMessageW(existing, WM_COMMAND, CMD_OPEN_SETTINGS, 0);
-                }
+            if (HWND existing = FindWindowW(L"FluidCursorHostWindowClass", nullptr)) {
+                PostMessageW(existing, WM_APP_OPEN_SETTINGS, 0, 0);
             }
             return 0;
         }
 
-        // Launch tiny zero-CPU guardian child process so even Task Manager "End Task"
-        // (TerminateProcess) immediately restores Windows system cursors within 1ms!
         SpawnCursorGuardian();
 
         wakeEvent_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-        // Register hidden message window AND all overlay windows strictly on the main UI thread.
-        // Because the main thread NEVER performs blocking D3D/DWM/VBlank/RPC/file calls,
-        // Windows can never flag FluidCursorOverlay as "Not Responding" or ghost the screen!
         if (!CreateHostWindow()) {
             CloseHandle(stopEvent_);
             CloseHandle(wakeEvent_);
@@ -126,7 +123,7 @@ public:
 
         RebuildOverlayWindowsOnMainThread();
 
-        if (!tray_.Initialize(hostHwnd_)) {
+        if (!tray_.Initialize(hostHwnd_, !configMgr_->Get().hideTrayIcon)) {
             D3DRenderer::DestroyOverlayWindows(activeOverlays_);
             DestroyWindow(hostHwnd_);
             CloseHandle(stopEvent_);
@@ -136,9 +133,9 @@ public:
         }
 
         RegisterRawMouseInput();
-        RegisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
+        RegisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID,   MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
+        RegisterHotKey(hostHwnd_, HOTKEY_SETTINGS_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
 
-        // Start dedicated D3D11 + DirectComposition render thread (owns ZERO HWNDs)
         running_.store(true, std::memory_order_release);
         renderThread_ = std::thread(&AppController::RenderThreadMain, this);
 
@@ -146,7 +143,6 @@ public:
             OpenSettingsWindow();
         }
 
-        // Pure non-blocking Win32 UI message loop (with dialog keyboard navigation for SettingsUI)
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (settingsUI_.IsOpen() && IsDialogMessageW(settingsUI_.Handle(), &msg)) {
@@ -158,8 +154,6 @@ public:
 
         settingsUI_.Close();
 
-        // Graceful shutdown: stop render thread FIRST so all DirectComposition targets detach
-        // cleanly before main thread destroys overlay HWNDs.
         running_.store(false, std::memory_order_release);
         SetEvent(stopEvent_);
         SetEvent(wakeEvent_);
@@ -168,6 +162,7 @@ public:
         }
 
         UnregisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID);
+        UnregisterHotKey(hostHwnd_, HOTKEY_SETTINGS_ID);
         tray_.Shutdown();
         DestroyRetiredOverlaysOnMainThread();
         D3DRenderer::DestroyOverlayWindows(activeOverlays_);
@@ -176,7 +171,6 @@ public:
         CloseHandle(wakeEvent_);
         CloseHandle(mutex);
 
-        // Final guarantee: system cursors restored cleanly
         CursorGuard::EmergencyRestoreSystemCursors();
         return 0;
     }
@@ -223,6 +217,11 @@ private:
             WS_OVERLAPPEDWINDOW,
             0, 0, 0, 0,
             nullptr, nullptr, hInstance_, this);
+        if (hostHwnd_) {
+            // Allow normal-IL re-launches to open Settings across UIPI when running with UIAccess
+            ChangeWindowMessageFilterEx(hostHwnd_, WM_APP_OPEN_SETTINGS, MSGFLT_ALLOW, nullptr);
+            ChangeWindowMessageFilterEx(hostHwnd_, WM_CLOSE, MSGFLT_ALLOW, nullptr);
+        }
         return hostHwnd_ != nullptr;
     }
 
@@ -230,8 +229,6 @@ private:
         auto fresh = D3DRenderer::CreateOverlayWindows(hInstance_);
         {
             std::lock_guard<std::mutex> lk(overlayMutex_);
-            // Keep old HWNDs alive until renderThread_ finishes detaching DComp targets
-            // and signals WM_APP_DESTROY_RETIRED back to mainThread.
             for (const auto& old : activeOverlays_) {
                 pendingRetireOverlays_.push_back(old);
             }
@@ -259,8 +256,8 @@ private:
 
     void RegisterRawMouseInput() {
         RAWINPUTDEVICE rid{};
-        rid.usUsagePage = 0x01; // Generic desktop controls
-        rid.usUsage = 0x02;     // Mouse
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
         rid.dwFlags = RIDEV_INPUTSINK;
         rid.hwndTarget = hostHwnd_;
         RegisterRawInputDevices(&rid, 1, sizeof(rid));
@@ -308,6 +305,14 @@ private:
         }
     }
 
+    void ApplyTrayVisibility(const AppConfig& cfg) {
+        bool en = userEnabled_.load(std::memory_order_acquire);
+        tray_.SetVisible(!cfg.hideTrayIcon, en, cfg.preset);
+        if (!cfg.hideTrayIcon) {
+            tray_.UpdateTooltip(en, cfg.preset);
+        }
+    }
+
     void SyncSettingsWindow() {
         if (!settingsUI_.IsOpen()) return;
         AppConfig cfgCopy;
@@ -318,7 +323,39 @@ private:
         settingsUI_.SyncFromState(
             userEnabled_.load(std::memory_order_acquire),
             cfgCopy,
-            TrayUI::IsAutoStartEnabled());
+            TrayUI::IsAutoStartEnabled(),
+            uiAccessActive_);
+    }
+
+    void PromptToggleUIAccess() {
+        HWND parent = settingsUI_.IsOpen() ? settingsUI_.Handle() : hostHwnd_;
+        if (uiAccessActive_) {
+            int ans = MessageBoxW(
+                parent,
+                L"当前正在运行系统界面覆盖版 (UIAccess)。\n\n点击“是”将卸载 Program Files\\FluidCursor 并清除本机自签名证书。",
+                L"卸载系统界面覆盖版",
+                MB_YESNO | MB_ICONQUESTION);
+            if (ans == IDYES) {
+                if (UIAccessInstaller::LaunchElevatedUninstall(parent)) {
+                    PostQuitMessage(0);
+                }
+            }
+        } else {
+            int ans = MessageBoxW(
+                parent,
+                L"Windows 系统内核要求窗口具备 UIAccess 权限才能覆盖开始菜单、控制栏与系统输入法选字框。\n\n"
+                L"点击“是”后将请求管理员授权并自动完成（无需安装任何 SDK）：\n"
+                L"1. 复制程序与配置到 C:\\Program Files\\FluidCursor\n"
+                L"2. 写入 uiAccess 清单并创建仅本机信任的自签名证书\n"
+                L"3. 自动重启为系统界面覆盖版（可随时在设置中一键彻底卸载）\n\n是否继续？",
+                L"启用系统界面覆盖 (UIAccess)",
+                MB_YESNO | MB_ICONINFORMATION);
+            if (ans == IDYES) {
+                if (UIAccessInstaller::LaunchElevatedInstall(parent)) {
+                    PostQuitMessage(0);
+                }
+            }
+        }
     }
 
     void OpenSettingsWindow() {
@@ -334,18 +371,18 @@ private:
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->UpdateConfig(nextCfg, saveToDisk);
             }
-            tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), nextCfg.preset);
+            ApplyTrayVisibility(nextCfg);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
         };
         cb.onEnabledChanged = [this](bool nextEnabled) {
             userEnabled_.store(nextEnabled, std::memory_order_release);
-            ThemePreset preset = ThemePreset::Mist;
+            AppConfig cur;
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                preset = configMgr_->Get().preset;
+                cur = configMgr_->Get();
             }
-            tray_.UpdateTooltip(nextEnabled, preset);
+            ApplyTrayVisibility(cur);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
         };
@@ -356,7 +393,7 @@ private:
                 configMgr_->ResetToDefaults();
                 fresh = configMgr_->Get();
             }
-            tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), fresh.preset);
+            ApplyTrayVisibility(fresh);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             SyncSettingsWindow();
@@ -370,6 +407,9 @@ private:
         cb.onAutoStartChanged = [](bool en) {
             TrayUI::SetAutoStartEnabled(en);
         };
+        cb.onToggleUIAccess = [this]() {
+            PromptToggleUIAccess();
+        };
 
         settingsUI_.ShowOrFocus(
             hInstance_,
@@ -377,30 +417,37 @@ private:
             userEnabled_.load(std::memory_order_acquire),
             cfgCopy,
             TrayUI::IsAutoStartEnabled(),
+            uiAccessActive_,
             cb);
+
+        // Prompt clean redraw of overlay after Settings window opens
+        configDirty_.store(true, std::memory_order_release);
+        SetEvent(wakeEvent_);
     }
 
     void HandleCommand(UINT cmd) {
-        // Never hold configMutex_ across Shell/Tray/Registry/SystemParametersInfo calls!
-        bool needTooltipUpdate = false;
+        bool needTraySync = false;
         bool openConfigFile = false;
         std::wstring cfgPathCopy;
-        ThemePreset presetForTip = ThemePreset::Mist;
-        bool enabledForTip = userEnabled_.load(std::memory_order_acquire);
+        AppConfig cfgForTray{};
 
         switch (cmd) {
         case CMD_OPEN_SETTINGS:
             OpenSettingsWindow();
             return;
 
+        case CMD_INSTALL_UIACCESS:
+            PromptToggleUIAccess();
+            return;
+
         case CMD_TOGGLE_ENABLE: {
-            enabledForTip = !enabledForTip;
-            userEnabled_.store(enabledForTip, std::memory_order_release);
+            bool nextEn = !userEnabled_.load(std::memory_order_acquire);
+            userEnabled_.store(nextEn, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                presetForTip = configMgr_->Get().preset;
+                cfgForTray = configMgr_->Get();
             }
-            needTooltipUpdate = true;
+            needTraySync = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -418,9 +465,9 @@ private:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->SetPreset(nextPreset);
+                cfgForTray = configMgr_->Get();
             }
-            presetForTip = nextPreset;
-            needTooltipUpdate = true;
+            needTraySync = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -444,11 +491,13 @@ private:
         case CMD_TRAIL_COMET:
         case CMD_TRAIL_NEON:
         case CMD_TRAIL_BEADS:
-        case CMD_TRAIL_MINIMAL: {
+        case CMD_TRAIL_MINIMAL:
+        case CMD_TRAIL_FLUID: {
             TrailStyle nextTrail = TrailStyle::Comet;
             if (cmd == CMD_TRAIL_NEON) nextTrail = TrailStyle::Neon;
             else if (cmd == CMD_TRAIL_BEADS) nextTrail = TrailStyle::Beads;
             else if (cmd == CMD_TRAIL_MINIMAL) nextTrail = TrailStyle::Minimal;
+            else if (cmd == CMD_TRAIL_FLUID) nextTrail = TrailStyle::Fluid;
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->SetTrailStyle(nextTrail);
@@ -482,19 +531,19 @@ private:
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
-        case CMD_TOGGLE_DIR_RECOVER:
+        case CMD_TOGGLE_PHYSICS_BLUR:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->Mutable().directionalRecovery = !configMgr_->Get().directionalRecovery;
+                configMgr_->Mutable().physicsMotionBlur = !configMgr_->Get().physicsMotionBlur;
                 configMgr_->Save();
             }
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
-        case CMD_TOGGLE_FOLLOW_DIR:
+        case CMD_TOGGLE_DIR_RECOVER:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->Mutable().followMoveDirection = !configMgr_->Get().followMoveDirection;
+                configMgr_->Mutable().directionalRecovery = !configMgr_->Get().directionalRecovery;
                 configMgr_->Save();
             }
             configDirty_.store(true, std::memory_order_release);
@@ -515,6 +564,17 @@ private:
                 configMgr_->Mutable().pauseInFullscreen = !configMgr_->Get().pauseInFullscreen;
                 configMgr_->Save();
             }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_HIDE_TRAY:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().hideTrayIcon = !configMgr_->Get().hideTrayIcon;
+                configMgr_->Save();
+                cfgForTray = configMgr_->Get();
+            }
+            needTraySync = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -539,8 +599,8 @@ private:
             break;
         }
 
-        if (needTooltipUpdate) {
-            tray_.UpdateTooltip(enabledForTip, presetForTip);
+        if (needTraySync) {
+            ApplyTrayVisibility(cfgForTray);
         }
         SyncSettingsWindow();
         if (openConfigFile && !cfgPathCopy.empty()) {
@@ -570,6 +630,8 @@ private:
         case WM_HOTKEY:
             if (wParam == HOTKEY_TOGGLE_ID) {
                 HandleCommand(CMD_TOGGLE_ENABLE);
+            } else if (wParam == HOTKEY_SETTINGS_ID) {
+                OpenSettingsWindow();
             }
             return 0;
 
@@ -586,6 +648,7 @@ private:
                     hwnd,
                     userEnabled_.load(std::memory_order_acquire),
                     cfgCopy,
+                    uiAccessActive_,
                     [this](bool open) {
                         menuOpen_.store(open, std::memory_order_release);
                         SetEvent(wakeEvent_);
@@ -598,12 +661,12 @@ private:
             return 0;
 
         case WM_APP_UPDATE_TRAY: {
-            ThemePreset preset = ThemePreset::Mist;
+            AppConfig cfgCopy;
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                preset = configMgr_->Get().preset;
+                cfgCopy = configMgr_->Get();
             }
-            tray_.UpdateTooltip(userEnabled_.load(std::memory_order_acquire), preset);
+            ApplyTrayVisibility(cfgCopy);
             SyncSettingsWindow();
             return 0;
         }
@@ -612,8 +675,19 @@ private:
             D3DRenderer::RefreshOverlayTopmost(activeOverlays_);
             return 0;
 
+        case WM_APP_OPEN_SETTINGS:
+            OpenSettingsWindow();
+            return 0;
+
         case WM_APP_DESTROY_RETIRED:
             DestroyRetiredOverlaysOnMainThread();
+            return 0;
+
+        case WM_SETTINGCHANGE:
+            if (wParam == SPI_SETWORKAREA ||
+                (lParam && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"TraySettings") == 0)) {
+                RebuildOverlayWindowsOnMainThread();
+            }
             return 0;
 
         case WM_DISPLAYCHANGE:
@@ -721,7 +795,6 @@ private:
         POINT lastSeenPt = initPt;
         bool needFinalStaticFrame = true;
         ULONGLONG lastHotReloadCheckMs = GetTickCount64();
-        ULONGLONG lastTopmostCheckMs = GetTickCount64();
         double nextFrameDeadlineSec = NowSec();
 
         std::vector<PendingSample> localSamples;
@@ -730,7 +803,6 @@ private:
         localClicks.reserve(16);
 
         while (running_.load(std::memory_order_acquire)) {
-            // 1. Check if mainThread rebuilt overlay HWNDs (display change / DPI change / resume)
             uint64_t desiredGen = 0;
             {
                 std::lock_guard<std::mutex> lk(overlayMutex_);
@@ -740,7 +812,6 @@ private:
                 }
             }
             if (desiredGen != attachedGen) {
-                // Detach all DComp targets from old HWNDs BEFORE signaling mainThread to destroy them
                 renderer.DetachMonitors();
                 {
                     std::lock_guard<std::mutex> lk(overlayMutex_);
@@ -760,7 +831,6 @@ private:
                 needFinalStaticFrame = true;
             }
 
-            // 2. Periodic config.json hot-reload check (every 800ms; never calls Tray UI from render thread!)
             ULONGLONG tickMs = GetTickCount64();
             bool cfgWasDirty = configDirty_.exchange(false, std::memory_order_acq_rel);
             if (cfgWasDirty || (tickMs - lastHotReloadCheckMs >= 800)) {
@@ -779,7 +849,6 @@ private:
                 }
             }
 
-            // 3. Pull queued Raw Input samples & clicks
             localSamples.clear();
             localClicks.clear();
             {
@@ -831,9 +900,6 @@ private:
                 }
             }
 
-            // 4. When Suspended (elevated installer, UAC Secure Desktop, hung app, spinning wait cursor,
-            //    Win11 Control Center, IME candidate window, fullscreen game, or paused):
-            //    Never push motion samples and NEVER busy-spin! Clear overlay once and sleep cleanly.
             if (!visible) {
                 if (desktopAccessible) {
                     lastSeenPt = curPt;
@@ -846,11 +912,8 @@ private:
                 }
 
                 if (!desktopAccessible) {
-                    // UAC Secure Desktop or Lock Screen: gentle 60ms low-power poll
                     WaitForSingleObject(stopEvent_, 60);
                 } else if (!localSamples.empty() || !localClicks.empty()) {
-                    // Mouse is actively moving over an elevated installer / Control Center / IME:
-                    // throttle to ~70Hz (< 0.1% CPU) instead of busy-spinning at 100% CPU!
                     WaitBoundedSec(frameTimer, 0.014);
                 } else {
                     HANDLE waitHandles[2] = { stopEvent_, wakeEvent_ };
@@ -860,7 +923,6 @@ private:
                 continue;
             }
 
-            // 5. Active desktop mode: feed Raw Input samples & clicks into MotionEngine
             for (const auto& s : localSamples) {
                 motion.PushSample(s.x, s.y, s.t);
             }
@@ -874,12 +936,6 @@ private:
                 needFinalStaticFrame = true;
             }
 
-            // Gently ask mainThread to refresh topmost Z-order only while actively visible & moving
-            if (!localSamples.empty() && (tickMs - lastTopmostCheckMs >= 1500)) {
-                lastTopmostCheckMs = tickMs;
-                PostMessageW(hostHwnd_, WM_APP_REFRESH_TOPMOST, 0, 0);
-            }
-
             float dpiScale = renderer.GetDpiScaleAt(curPt);
             MotionSnapshot snap = motion.Step(nowSec, dpiScale, activeCfg, showCursorShape, guard.shape);
 
@@ -891,8 +947,6 @@ private:
                 }
 
                 if (!snap.isIdle) {
-                    // Pace smoothly to the active monitor's native refresh rate using a bounded high-res timer.
-                    // If low-end GPU backpressure skipped this tick, pause briefly (2ms) so next tick gets freshest mouse pos!
                     if (!submitted) {
                         WaitBoundedSec(frameTimer, 0.002);
                         nextFrameDeadlineSec = NowSec();
@@ -913,8 +967,6 @@ private:
                     nextFrameDeadlineSec = NowSec();
                 }
             } else {
-                // Zero-CPU / Zero-GPU idle sleep: wake instantly on Raw Input movement,
-                // or check periodically (45ms) for hover cursor shape, window changes, or auto-hide fade trigger.
                 HANDLE waitHandles[2] = { stopEvent_, wakeEvent_ };
                 WaitForMultipleObjects(2, waitHandles, FALSE, 45);
                 nextFrameDeadlineSec = NowSec();
@@ -933,6 +985,7 @@ private:
     HANDLE wakeEvent_ = nullptr;
     HANDLE stopEvent_ = nullptr;
     double qpcFreq_ = 1.0;
+    bool uiAccessActive_ = false;
 
     std::unique_ptr<ConfigManager> configMgr_;
     TrayUI tray_;
@@ -942,7 +995,6 @@ private:
     std::mutex inputMutex_;
     std::mutex overlayMutex_;
 
-    // Main-thread owned live overlay HWNDs + async retire handshake lists
     std::vector<MonitorWindowDesc> activeOverlays_;
     std::vector<MonitorWindowDesc> sharedOverlayDescs_;
     std::vector<MonitorWindowDesc> pendingRetireOverlays_;
@@ -969,29 +1021,33 @@ LONG WINAPI CrashHandler(EXCEPTION_POINTERS*) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
-    // Enable Per-Monitor DPI Awareness V2 for native 4K sharpness & exact virtual desktop coordinates
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-    // Ensure system cursors are always restored on any unexpected crash or abnormal exit
     SetUnhandledExceptionFilter(CrashHandler);
     std::atexit(fc::CursorGuard::EmergencyRestoreSystemCursors);
-
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    // Parse optional CLI flags:
-    //   --cursor-guardian <parentPid> : ultra-light watchdog restoring cursors on parent exit/kill
-    //   --render-preview <path.png>   : offline GPU velocity-morph verification render
-    //   --render-shapes <path.png>    : offline GPU 9-shape & cross-morph showcase render
     std::wstring previewPath;
     std::wstring shapesPath;
+    std::wstring uiAccessSrcExe;
     DWORD guardianParentPid = 0;
+    DWORD installerCallerPid = 0;
     bool openSettingsOnStart = false;
+    bool runInstallUIAccess = false;
+    bool runUninstallUIAccess = false;
+
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             if (wcscmp(argv[i], L"--settings") == 0) {
                 openSettingsOnStart = true;
+            } else if (wcscmp(argv[i], L"--install-uiaccess") == 0) {
+                runInstallUIAccess = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') uiAccessSrcExe = argv[++i];
+                if (i + 1 < argc && argv[i + 1][0] != L'-') installerCallerPid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
+            } else if (wcscmp(argv[i], L"--uninstall-uiaccess") == 0) {
+                runUninstallUIAccess = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') installerCallerPid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
             } else if (i + 1 < argc && wcscmp(argv[i], L"--render-preview") == 0) {
                 previewPath = argv[++i];
             } else if (i + 1 < argc && wcscmp(argv[i], L"--render-shapes") == 0) {
@@ -1001,6 +1057,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
         }
         LocalFree(argv);
+    }
+
+    if (runInstallUIAccess) {
+        int rc = fc::UIAccessInstaller::RunElevatedInstall(uiAccessSrcExe, installerCallerPid);
+        CoUninitialize();
+        return rc;
+    }
+
+    if (runUninstallUIAccess) {
+        int rc = fc::UIAccessInstaller::RunElevatedUninstall(installerCallerPid);
+        CoUninitialize();
+        return rc;
     }
 
     if (guardianParentPid != 0) {

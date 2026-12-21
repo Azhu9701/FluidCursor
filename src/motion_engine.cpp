@@ -9,7 +9,40 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kShapeTransitionSec = 0.145f; // Crisp yet silky cross-shape morph duration
+
+struct Pt2 {
+    float x, y;
+};
+
+// Centripetal Catmull-Rom evaluation (alpha = 0.5): mathematically guaranteed zero cusps or overshoot on sharp turns!
+Pt2 EvalCentripetalCR(Pt2 p0, Pt2 p1, Pt2 p2, Pt2 p3, float uNorm) {
+    auto segParam = [](Pt2 a, Pt2 b) -> float {
+        float d = std::hypot(b.x - a.x, b.y - a.y);
+        return std::max(std::sqrt(std::max(d, 1e-4f)), 0.05f);
+    };
+    float t0 = 0.0f;
+    float t1 = t0 + segParam(p0, p1);
+    float t2 = t1 + segParam(p1, p2);
+    float t3 = t2 + segParam(p2, p3);
+    float t = t1 + (t2 - t1) * std::clamp(uNorm, 0.0f, 1.0f);
+
+    auto lerpPt = [](Pt2 a, Pt2 b, float ta, float tb, float tv) -> Pt2 {
+        float denom = tb - ta;
+        float w = (std::abs(denom) > 1e-5f) ? ((tv - ta) / denom) : 0.0f;
+        return { a.x + (b.x - a.x) * w, a.y + (b.y - a.y) * w };
+    };
+
+    Pt2 A1 = lerpPt(p0, p1, t0, t1, t);
+    Pt2 A2 = lerpPt(p1, p2, t1, t2, t);
+    Pt2 A3 = lerpPt(p2, p3, t2, t3, t);
+
+    Pt2 B1 = lerpPt(A1, A2, t0, t2, t);
+    Pt2 B2 = lerpPt(A2, A3, t1, t3, t);
+
+    return lerpPt(B1, B2, t1, t2, t);
 }
+
+} // namespace
 
 MotionEngine::MotionEngine() = default;
 
@@ -35,15 +68,17 @@ void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale, Cursor
     pathPoints_.clear();
     headX_ = x;
     headY_ = y;
+    prevFrameX_ = x;
+    prevFrameY_ = y;
     lastStepSec_ = nowSec;
     lastMoveSec_ = nowSec - 1.0;
     lastActivitySec_ = nowSec;
     smoothSpeedDip_ = 0.0f;
+    smoothFrameDispDip_ = 0.0f;
     morph_ = 0.0f;
     trailVis_ = 0.0f;
     renderAngle_ = kRestAngleRad;
     moveAngle_ = kRestAngleRad;
-    followWeight_ = 0.0f;
     curveSpinSmooth_ = 0.0f;
     latchedSpin_ = 0.0f;
     recoverySpinPulse_ = 0.0f;
@@ -84,7 +119,7 @@ void MotionEngine::PushSample(float x, float y, double nowSec) {
             float pdx = x - back.x;
             float pdy = y - back.y;
             float pdist = std::sqrt(pdx * pdx + pdy * pdy);
-            if (pdist >= 2.0f) {
+            if (pdist >= 1.6f) {
                 pathPoints_.push_back({ x, y, nowSec });
             } else {
                 pathPoints_.back().x = x;
@@ -94,8 +129,8 @@ void MotionEngine::PushSample(float x, float y, double nowSec) {
         }
     }
 
-    while (speedWindow_.size() > 96) speedWindow_.pop_front();
-    while (pathPoints_.size() > 160) pathPoints_.pop_front();
+    while (speedWindow_.size() > 128) speedWindow_.pop_front();
+    while (pathPoints_.size() > 260) pathPoints_.pop_front();
 }
 
 void MotionEngine::OnMouseButton(bool down, float x, float y, double nowSec) {
@@ -110,9 +145,11 @@ void MotionEngine::OnMouseButton(bool down, float x, float y, double nowSec) {
 
 void MotionEngine::BuildSmoothTrail(
     double nowSec,
+    float dt,
     float dpiScale,
     const AppConfig& cfg,
     float trailVisibility,
+    float maxTrailLenPx,
     std::vector<TrailNode>& outTrail) const {
 
     outTrail.clear();
@@ -120,11 +157,19 @@ void MotionEngine::BuildSmoothTrail(
         return;
     }
 
-    const double durationSec = static_cast<double>(cfg.trailDurationMs) * 0.001;
+    double durationSec = static_cast<double>(cfg.trailDurationMs) * 0.001;
+    if (cfg.physicsMotionBlur) {
+        // Shutter-interval physical exposure: ties trail age directly to frame interval dt
+        // scaled by user's trailDurationMs slider (175ms = 1.0x reference shutter exposure).
+        double shutterMult = std::clamp(static_cast<double>(cfg.trailDurationMs) / 175.0, 0.35, 3.5);
+        durationSec = std::clamp(static_cast<double>(dt) * (3.2 * shutterMult), 0.018, 0.24);
+    }
+
     float widthMult = 1.0f;
     if (cfg.trailStyle == TrailStyle::Minimal) widthMult = 0.62f;
     else if (cfg.trailStyle == TrailStyle::Neon) widthMult = 1.08f;
     else if (cfg.trailStyle == TrailStyle::Beads) widthMult = 0.92f;
+    else if (cfg.trailStyle == TrailStyle::Fluid) widthMult = 1.12f;
     const float headRadius = (cfg.trailWidth * 0.5f * widthMult) * dpiScale;
 
     struct ActivePt {
@@ -135,12 +180,13 @@ void MotionEngine::BuildSmoothTrail(
     pts.reserve(pathPoints_.size() + 1);
     pts.push_back({ headX_, headY_, 1.0f });
 
+    const float minPtDistSq = 1.25f * dpiScale * dpiScale;
     for (auto it = pathPoints_.rbegin(); it != pathPoints_.rend(); ++it) {
         double age = nowSec - it->t;
         if (age > durationSec) continue;
         float dx = it->x - pts.back().x;
         float dy = it->y - pts.back().y;
-        if (dx * dx + dy * dy < 1.5f * dpiScale * dpiScale) continue;
+        if (dx * dx + dy * dy < minPtDistSq) continue;
         float u = std::clamp(1.0f - static_cast<float>(age / durationSec), 0.0f, 1.0f);
         pts.push_back({ it->x, it->y, u });
     }
@@ -153,39 +199,34 @@ void MotionEngine::BuildSmoothTrail(
     for (size_t i = 1; i < pts.size(); ++i) {
         totalLen += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
     }
-    if (totalLen < 3.0f * dpiScale) {
+    if (totalLen < 2.5f * dpiScale) {
         return;
     }
 
+    // Build ultra-smooth centripetal Catmull-Rom polyline (zero cusps, zero corner segmentation!)
     std::vector<ActivePt> dense;
-    dense.reserve(256);
+    dense.reserve(512);
     dense.push_back(pts.front());
 
     const size_t n = pts.size();
     for (size_t i = 0; i + 1 < n; ++i) {
-        const ActivePt& p0 = (i == 0) ? pts[0] : pts[i - 1];
-        const ActivePt& p1 = pts[i];
-        const ActivePt& p2 = pts[i + 1];
-        const ActivePt& p3 = (i + 2 < n) ? pts[i + 2] : pts[n - 1];
+        Pt2 p1{ pts[i].x, pts[i].y };
+        Pt2 p2{ pts[i + 1].x, pts[i + 1].y };
+        Pt2 p0 = (i == 0)
+            ? Pt2{ 2.0f * p1.x - p2.x, 2.0f * p1.y - p2.y }
+            : Pt2{ pts[i - 1].x, pts[i - 1].y };
+        Pt2 p3 = (i + 2 < n)
+            ? Pt2{ pts[i + 2].x, pts[i + 2].y }
+            : Pt2{ 2.0f * p2.x - p1.x, 2.0f * p2.y - p1.y };
 
         float segLen = std::hypot(p2.x - p1.x, p2.y - p1.y);
-        int subs = std::clamp(static_cast<int>(std::ceil(segLen / (6.5f * dpiScale))), 1, 8);
+        int subs = std::clamp(static_cast<int>(std::ceil(segLen / (3.8f * dpiScale))), 1, 16);
 
         for (int s = 1; s <= subs; ++s) {
             float t = static_cast<float>(s) / static_cast<float>(subs);
-            float t2 = t * t;
-            float t3 = t2 * t;
-
-            float x = 0.5f * ((2.0f * p1.x) +
-                              (-p0.x + p2.x) * t +
-                              (2.0f * p0.x - 5.0f * p1.x + 4.0f * p2.x - p3.x) * t2 +
-                              (-p0.x + 3.0f * p1.x - 3.0f * p2.x + p3.x) * t3);
-            float y = 0.5f * ((2.0f * p1.y) +
-                              (-p0.y + p2.y) * t +
-                              (2.0f * p0.y - 5.0f * p1.y + 4.0f * p2.y - p3.y) * t2 +
-                              (-p0.y + 3.0f * p1.y - 3.0f * p2.y + p3.y) * t3);
-            float u = p1.u + (p2.u - p1.u) * t;
-            dense.push_back({ x, y, u });
+            Pt2 c = EvalCentripetalCR(p0, p1, p2, p3, t);
+            float u = pts[i].u + (pts[i + 1].u - pts[i].u) * t;
+            dense.push_back({ c.x, c.y, u });
         }
     }
 
@@ -193,11 +234,23 @@ void MotionEngine::BuildSmoothTrail(
     for (size_t i = 1; i < dense.size(); ++i) {
         cumLen[i] = cumLen[i - 1] + std::hypot(dense[i].x - dense[i - 1].x, dense[i].y - dense[i - 1].y);
     }
-    const float splineLen = cumLen.back();
+
+    float splineLen = cumLen.back();
+    if (maxTrailLenPx > 0.0f && splineLen > maxTrailLenPx) {
+        splineLen = maxTrailLenPx;
+    }
     if (splineLen < 2.5f * dpiScale) return;
 
     const size_t nodeBudget = static_cast<size_t>(std::clamp(cfg.maxTrailNodes, 12, static_cast<int>(kMaxShaderTrailPoints)));
-    const float spacing = (cfg.trailStyle == TrailStyle::Beads) ? (14.5f * dpiScale) : (9.0f * dpiScale);
+    float baseSpacing = 9.0f;
+    if (cfg.trailStyle == TrailStyle::Beads) {
+        baseSpacing = 14.0f;
+    } else if (nodeBudget > 36) {
+        // Higher user node budgets pack finer micro-segments along fast curves to eliminate any visible polygon edges
+        baseSpacing = std::clamp(9.0f * (36.0f / static_cast<float>(nodeBudget)), 3.2f, 9.0f);
+    }
+    const float spacing = baseSpacing * dpiScale;
+
     size_t targetCount = std::clamp<size_t>(
         static_cast<size_t>(std::ceil(splineLen / spacing)) + 2,
         6,
@@ -223,9 +276,9 @@ void MotionEngine::BuildSmoothTrail(
         float timeU = a.u + (b.u - a.u) * localT;
 
         float spatialU = 1.0f - frac;
-        float combinedU = std::min(timeU, spatialU);
+        float combinedU = cfg.physicsMotionBlur ? spatialU : std::min(timeU, spatialU);
         float radius = headRadius * std::pow(combinedU, 1.18f);
-        float alpha = trailVisibility * std::pow(combinedU, 1.25f);
+        float alpha = trailVisibility * std::pow(combinedU, 1.22f);
 
         if (k == 0) {
             radius = headRadius;
@@ -244,6 +297,7 @@ MotionSnapshot MotionEngine::Step(
 
     MotionSnapshot snap{};
     snap.dpiScale = dpiScale;
+    snap.timeSec = static_cast<float>(std::fmod(nowSec, 10000.0));
 
     if (!initialized_) {
         return snap;
@@ -252,13 +306,23 @@ MotionSnapshot MotionEngine::Step(
     float dt = static_cast<float>(std::clamp(nowSec - lastStepSec_, 0.0005, 0.05));
     lastStepSec_ = nowSec;
 
+    // Physical per-frame displacement (for motion-blur trail mode)
+    float frameDispPx = std::hypot(headX_ - prevFrameX_, headY_ - prevFrameY_);
+    float frameDispDip = frameDispPx / std::max(dpiScale, 0.5f);
+    prevFrameX_ = headX_;
+    prevFrameY_ = headY_;
+
+    float dispTau = (frameDispDip > smoothFrameDispDip_) ? 0.009f : 0.024f;
+    smoothFrameDispDip_ += (frameDispDip - smoothFrameDispDip_) * (1.0f - std::exp(-dt / dispTau));
+    if (smoothFrameDispDip_ < 0.25f) smoothFrameDispDip_ = 0.0f;
+
     // 1. Prune expired points from speed window & path
     const double speedWindowSec = 0.036;
     while (speedWindow_.size() > 2 && (nowSec - speedWindow_.front().t) > speedWindowSec) {
         speedWindow_.pop_front();
     }
 
-    const double keepTrailSec = static_cast<double>(cfg.trailDurationMs) * 0.001 + 0.05;
+    const double keepTrailSec = static_cast<double>(cfg.trailDurationMs) * 0.001 + 0.06;
     while (pathPoints_.size() > 2 && (nowSec - pathPoints_.front().t) > keepTrailSec) {
         pathPoints_.pop_front();
     }
@@ -295,18 +359,15 @@ MotionSnapshot MotionEngine::Step(
     if (smoothSpeedDip_ < 1.0f) smoothSpeedDip_ = 0.0f;
 
     // 3. Update movement direction vector & track signed CW (+) / CCW (-) curvature
-    // When followMoveDirection is enabled, track heading smoothly even at gentle speeds (>24 DIP/s)
-    // so the crisp arrow naturally steers into the direction of motion!
+    // Only engage direction tracking once moving cleanly past micro-aiming speed so resting arrows NEVER wobble!
     float netDist = std::hypot(netDx, netDy);
-    float minTrackDist = cfg.followMoveDirection ? (2.2f * dpiScale) : (3.5f * dpiScale);
-    float minTrackSpeed = cfg.followMoveDirection ? 24.0f : (cfg.morphStartSpeed * 0.45f);
+    float minTrackDist = 4.0f * dpiScale;
+    float minTrackSpeed = cfg.physicsMotionBlur ? 120.0f : (cfg.morphStartSpeed * 0.55f);
     if (netDist > minTrackDist && smoothSpeedDip_ > minTrackSpeed) {
         float prevMoveAng = moveAngle_;
         float dirX = netDx / netDist;
         float dirY = netDy / netDist;
-        // Slightly calmer heading filter at low speed to reject 1-2px sensor jitter, agile at high speed
-        float dirTau = (smoothSpeedDip_ < 160.0f) ? 0.036f : 0.018f;
-        float dirBlend = 1.0f - std::exp(-dt / dirTau);
+        float dirBlend = 1.0f - std::exp(-dt / 0.020f);
         moveDirX_ += (dirX - moveDirX_) * dirBlend;
         moveDirY_ += (dirY - moveDirY_) * dirBlend;
         float len = std::hypot(moveDirX_, moveDirY_);
@@ -315,7 +376,6 @@ MotionSnapshot MotionEngine::Step(
             moveDirY_ /= len;
             moveAngle_ = std::atan2(moveDirY_, moveDirX_);
 
-            // Signed angular velocity in screen Y-down coords (+ = clockwise, - = counter-clockwise)
             float dAng = WrapAngleDelta(moveAngle_, prevMoveAng);
             float angVel = std::clamp(dAng / std::max(dt, 0.005f), -16.0f, 16.0f);
             float normSpin = std::clamp(angVel / 6.5f, -1.0f, 1.0f);
@@ -326,38 +386,58 @@ MotionSnapshot MotionEngine::Step(
         curveSpinSmooth_ *= std::exp(-dt / 0.08f);
     }
 
-    // 4. Velocity-driven morph state: 0 = crisp shape, 1 = melted into sleek comet trail
+    // 4. Velocity-driven OR Frame-Displacement Motion-Blur morph state
     float prevMorph = morph_;
-    float targetMorph = SmoothStep(cfg.morphStartSpeed, cfg.morphFullSpeed, smoothSpeedDip_);
+    float targetMorph = 0.0f;
+    float maxPhysTrailLenPx = -1.0f; // < 0 means unbounded (classic duration mode)
+
+    if (cfg.physicsMotionBlur) {
+        // Normalize frame displacement to a 60Hz reference shutter so 60Hz/144Hz/240Hz all feel physical & proportional
+        float ref60Disp = smoothFrameDispDip_ * (0.01667f / std::max(dt, 0.0025f));
+        float startDisp = std::clamp(cfg.morphStartSpeed * 0.01667f, 2.5f, 18.0f);
+        float fullDisp = std::max(startDisp + 14.0f, cfg.morphFullSpeed * 0.01667f);
+        targetMorph = SmoothStep(startDisp, fullDisp, ref60Disp);
+
+        float shutterMult = std::clamp(cfg.trailDurationMs / 175.0f, 0.35f, 3.5f);
+        // Physical streak length proportional to exact displacement traveled per frame interval!
+        maxPhysTrailLenPx = std::max(frameDispPx, smoothFrameDispDip_ * dpiScale) * (2.6f * shutterMult);
+    } else {
+        targetMorph = SmoothStep(cfg.morphStartSpeed, cfg.morphFullSpeed, smoothSpeedDip_);
+    }
+
     float morphTau = (targetMorph > morph_)
         ? (cfg.morphInMs * 0.001f)
         : (cfg.morphOutMs * 0.001f);
+    if (cfg.physicsMotionBlur) {
+        // Snappier shutter response in physics motion-blur mode
+        morphTau = (targetMorph > morph_) ? std::min(morphTau, 0.025f) : std::min(morphTau, 0.065f);
+    }
     float morphAlpha = 1.0f - std::exp(-dt / std::max(morphTau, 0.005f));
     morph_ += (targetMorph - morph_) * morphAlpha;
     if (morph_ < 0.0015f && targetMorph == 0.0f) morph_ = 0.0f;
     if (morph_ > 0.9985f && targetMorph == 1.0f) morph_ = 1.0f;
 
-    // Latch swipe winding direction while morphed so recovery knows whether the sweep was CW or CCW
+    // Latch swipe winding direction ONLY during genuine high-speed morphed swipes (>= 0.35)
+    // so gentle left/right aiming NEVER produces unwanted wobble!
     if (cfg.directionalRecovery) {
-        if (morph_ >= 0.25f) {
+        if (morph_ >= 0.35f) {
             wasMorphedHigh_ = true;
-            if (std::abs(curveSpinSmooth_) > 0.10f) {
+            if (std::abs(curveSpinSmooth_) > 0.12f) {
                 latchedSpin_ = std::clamp(
                     latchedSpin_ * 0.55f + curveSpinSmooth_ * 0.85f,
                     -1.0f, 1.0f);
             }
         }
-        // Trigger directional bloom flourish right as trail begins recovering back into cursor
-        if (wasMorphedHigh_ && morph_ < prevMorph && morph_ < 0.75f && std::abs(latchedSpin_) > 0.14f) {
+        if (wasMorphedHigh_ && morph_ < prevMorph && morph_ < 0.72f && std::abs(latchedSpin_) > 0.16f) {
             recoverySpinPulse_ = latchedSpin_;
             wasMorphedHigh_ = false;
         }
         if (morph_ <= 0.01f && targetMorph == 0.0f) {
-            latchedSpin_ *= std::exp(-dt / 0.11f);
+            latchedSpin_ *= std::exp(-dt / 0.10f);
             if (std::abs(latchedSpin_) < 0.01f) latchedSpin_ = 0.0f;
             wasMorphedHigh_ = false;
         }
-        recoverySpinPulse_ *= std::exp(-dt / 0.14f);
+        recoverySpinPulse_ *= std::exp(-dt / 0.13f);
         if (std::abs(recoverySpinPulse_) < 0.008f) recoverySpinPulse_ = 0.0f;
     } else {
         latchedSpin_ = 0.0f;
@@ -366,11 +446,13 @@ MotionSnapshot MotionEngine::Step(
     }
 
     // Strictly suppress any trail before the cursor actually begins morphing
-    float trailTarget = SmoothStep(0.06f, 0.42f, morph_);
-    float trailTau = (trailTarget > trailVis_) ? 0.022f : std::min(0.055f, cfg.morphOutMs * 0.00055f);
+    float trailTarget = cfg.physicsMotionBlur
+        ? SmoothStep(0.03f, 0.32f, morph_)
+        : SmoothStep(0.06f, 0.42f, morph_);
+    float trailTau = (trailTarget > trailVis_) ? 0.018f : std::min(0.050f, cfg.morphOutMs * 0.00050f);
     trailVis_ += (trailTarget - trailVis_) * (1.0f - std::exp(-dt / std::max(trailTau, 0.008f)));
     if (morph_ <= 0.02f && targetMorph == 0.0f) {
-        trailVis_ *= std::exp(-dt / 0.015f);
+        trailVis_ *= std::exp(-dt / 0.014f);
     }
     if (trailVis_ < 0.003f && trailTarget == 0.0f) {
         trailVis_ = 0.0f;
@@ -381,7 +463,7 @@ MotionSnapshot MotionEngine::Step(
         }
     }
 
-    // 5. Cross-shape smooth SDF morph state machine (Arrow <-> Hand <-> IBeam <-> Resize <-> Cross <-> Move)
+    // 5. Cross-shape smooth SDF morph state machine (all 11 unified shapes!)
     if (targetShape != currShape_) {
         if (morph_ >= 0.78f) {
             prevShape_ = targetShape;
@@ -409,34 +491,18 @@ MotionSnapshot MotionEngine::Step(
     float shapeEased = 1.0f - invT * invT * invT;
     float shapeBreathScale = 1.0f + 0.055f * std::sin(shapeEased * kPi) * (1.0f - morph_);
 
-    // 6. Real-time movement heading follow + CW/CCW winding-aware orientation recovery
-    if (cfg.followMoveDirection && currShape_ == CursorShape::Arrow) {
-        bool activelyMoving = (smoothSpeedDip_ > 30.0f) || (morph_ > 0.02f);
-        if (activelyMoving) {
-            followWeight_ += (1.0f - followWeight_) * (1.0f - std::exp(-dt / 0.032f));
-        } else if (idleSec > 0.16) {
-            // Brief 160ms dwell before smoothly rotating back to standard upper-left rest pose
-            followWeight_ *= std::exp(-dt / 0.105f);
-            if (followWeight_ < 0.002f) followWeight_ = 0.0f;
-        }
-    } else {
-        followWeight_ = 0.0f;
-    }
-
-    float morphOrientBlend = SmoothStep(0.02f, 0.36f, morph_);
-    float orientBlend = std::max(morphOrientBlend, followWeight_);
+    // 6. Rock-solid aiming orientation + CW/CCW winding-aware bloom recovery
+    // Keep arrow strictly locked to -116 deg until morph >= 0.14 so slow/micro moves NEVER wobble!
+    float orientBlend = SmoothStep(0.14f, 0.56f, morph_);
     float spinOvershootRad = (cfg.directionalRecovery && morph_ < 0.45f)
-        ? (recoverySpinPulse_ * 0.24f * (1.0f - SmoothStep(0.0f, 0.45f, morph_)))
+        ? (recoverySpinPulse_ * 0.22f * (1.0f - SmoothStep(0.0f, 0.45f, morph_)))
         : 0.0f;
     float targetRestAngle = kRestAngleRad + spinOvershootRad;
     float desiredAngle = LerpAngle(targetRestAngle, moveAngle_, orientBlend);
 
     float angleDelta = WrapAngleDelta(desiredAngle, renderAngle_);
-    // When blooming back from a curved swipe, continue flowing with CW/CCW wrist momentum
-    // instead of abruptly reversing across the ~180 deg ambiguity boundary!
     if (cfg.directionalRecovery &&
-        ((targetMorph < morph_ && morph_ > 0.12f && morph_ < 0.85f) ||
-         (cfg.followMoveDirection && followWeight_ > 0.05f && followWeight_ < 0.85f && idleSec > 0.16)) &&
+        (targetMorph < morph_ && morph_ > 0.14f && morph_ < 0.85f) &&
         std::abs(latchedSpin_) > 0.22f &&
         std::abs(angleDelta) > 1.75f) {
         if (latchedSpin_ > 0.0f && angleDelta < 0.0f) {
@@ -445,7 +511,7 @@ MotionSnapshot MotionEngine::Step(
             angleDelta -= kTwoPi;
         }
     }
-    float angleTau = (morph_ > 0.05f) ? 0.018f : ((followWeight_ > 0.25f) ? 0.028f : 0.052f);
+    float angleTau = (morph_ > 0.14f) ? 0.018f : 0.048f;
     float angleAlpha = 1.0f - std::exp(-dt / angleTau);
     renderAngle_ += angleDelta * angleAlpha;
     renderAngle_ = WrapAngleDelta(renderAngle_, 0.0f);
@@ -453,7 +519,7 @@ MotionSnapshot MotionEngine::Step(
     // 7. Smooth Auto-Hide Idle Cursor fade (0% CPU while waiting and while hidden!)
     double nextAutoHideWakeSec = -1.0;
     bool fadeSettled = true;
-    if (cfg.autoHideDelaySec >= 0.5f && showCursorShape) {
+    if (cfg.autoHideDelaySec >= 0.5f && showCursorShape && !IsAnimatedCursorShape(currShape_)) {
         double quietSec = std::max(0.0, nowSec - lastActivitySec_);
         bool wantHide = (quietSec >= static_cast<double>(cfg.autoHideDelaySec)) && !buttonDown_;
         if (wantHide) {
@@ -494,17 +560,17 @@ MotionSnapshot MotionEngine::Step(
     }
 
     // 9. Build smooth ribbon trail
-    BuildSmoothTrail(nowSec, dpiScale, cfg, trailVis_, snap.trail);
+    BuildSmoothTrail(nowSec, dt, dpiScale, cfg, trailVis_, maxPhysTrailLenPx, snap.trail);
 
-    // 10. Compute tight AABB + trail-only AABB + Oriented Bounding Box (OBB) to cut low-end GPU fill-rate by 4x-12x!
-    const float cursorPad = (cfg.arrowSize * 1.65f + cfg.trailWidth + 18.0f) * dpiScale;
+    // 10. Compute tight AABB + trail-only AABB + Oriented Bounding Box (OBB)
+    const float cursorPad = (cfg.arrowSize * 1.75f + cfg.trailWidth + 20.0f) * dpiScale;
     float minX = headX_ - cursorPad;
     float minY = headY_ - cursorPad;
     float maxX = headX_ + cursorPad;
     float maxY = headY_ + cursorPad;
 
     float tMinX = 1e9f, tMinY = 1e9f, tMaxX = -1e9f, tMaxY = -1e9f;
-    const float glowExtra = std::max(14.0f * dpiScale, cfg.trailWidth * 1.15f * dpiScale);
+    const float glowExtra = std::max(16.0f * dpiScale, cfg.trailWidth * 1.35f * dpiScale);
     for (const auto& node : snap.trail) {
         float rPad = node.radius + glowExtra;
         float nx0 = node.x - rPad, nx1 = node.x + rPad;
@@ -530,7 +596,6 @@ MotionSnapshot MotionEngine::Step(
         maxY = std::max(maxY, clickPulseY_ + ringPad);
     }
 
-    // Default quadCorners = AABB; upgrade to OBB along trail axis whenever it shrinks shaded pixel area!
     float aabbArea = std::max(1.0f, (maxX - minX) * (maxY - minY));
     snap.quadCorners[0][0] = minX; snap.quadCorners[0][1] = minY;
     snap.quadCorners[1][0] = maxX; snap.quadCorners[1][1] = minY;
@@ -601,12 +666,14 @@ MotionSnapshot MotionEngine::Step(
     snap.trailMaxY = tMaxY;
     snap.nextAutoHideWakeSec = nextAutoHideWakeSec;
 
-    bool angleSettled = std::abs(WrapAngleDelta(kRestAngleRad, renderAngle_)) < 0.004f && (followWeight_ < 0.003f);
+    bool animatedShape = showCursorShape && (IsAnimatedCursorShape(currShape_) || IsAnimatedCursorShape(prevShape_));
+    bool angleSettled = std::abs(WrapAngleDelta(kRestAngleRad, renderAngle_)) < 0.004f;
     bool spinSettled = (std::abs(recoverySpinPulse_) < 0.01f && std::abs(latchedSpin_) < 0.015f);
     bool shapeSettled = (shapeBlendRaw_ >= 1.0f);
     bool trailEmpty = snap.trail.empty();
     bool clickDone = (clickPulse == 0.0f && clickScale_ == 1.0f && !buttonDown_);
-    snap.isIdle = (idleSec > 0.08) &&
+    snap.isIdle = !animatedShape &&
+                  (idleSec > 0.08) &&
                   (morph_ == 0.0f) &&
                   (trailVis_ == 0.0f) &&
                   trailEmpty &&

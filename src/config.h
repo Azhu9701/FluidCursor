@@ -25,7 +25,8 @@ enum class TrailStyle : int {
     Comet   = 0,   // Seamless tapered liquid comet ribbon
     Neon    = 1,   // Luminous energy ribbon with enhanced outer halo
     Beads   = 2,   // osu! inspired fading luminous orb trail along spline
-    Minimal = 3    // Ultra-slim razor-clean whisper ribbon
+    Minimal = 3,   // Ultra-slim razor-clean whisper ribbon
+    Fluid   = 4    // Iridescent fluid-vortex ribbon with analytical swirl shimmer
 };
 
 struct ColorRGBA {
@@ -53,7 +54,7 @@ struct AppConfig {
     // Geometry in logical DIPs (automatically scaled by monitor DPI)
     float arrowSize = 22.0f;        // Overall cursor size in DIPs
     float trailWidth = 10.5f;       // Trail head diameter in DIPs
-    float trailDurationMs = 175.0f; // Trail lifetime in milliseconds
+    float trailDurationMs = 175.0f; // Trail lifetime in milliseconds (or shutter scale in physics mode)
     float trailOpacity = 0.42f;     // Peak trail opacity [0.05..1.0]
     float arrowOpacity = 0.94f;     // Rest cursor opacity [0.2..1.0]
 
@@ -68,10 +69,11 @@ struct AppConfig {
     bool pauseInFullscreen = true;
     bool clickPulse = true;
     bool directionalRecovery = true;  // CW/CCW curvature-aware bloom & angular settle
-    bool followMoveDirection = false; // Rotate arrow smoothly to point along movement direction (opt-in)
+    bool physicsMotionBlur = false;   // Frame-displacement motion blur trail mode
+    bool hideTrayIcon = false;        // Hide taskbar tray icon (reopen settings via Ctrl+Alt+S or re-launching exe)
     float glowStrength = 0.18f;
     float autoHideDelaySec = 0.0f;    // 0 = disabled; >0 = smoothly fade out cursor after N idle seconds
-    int maxTrailNodes = 28;           // 12..48 spline nodes (28 balances silky curve & low-end GPU speed)
+    int maxTrailNodes = 48;           // 12..128 spline nodes (higher = zero segmentation on fast wide arcs)
 
     // Custom hex colors (active when preset == "custom")
     std::string customColorHex = "#DCE4F0";

@@ -33,12 +33,14 @@ enum CtrlId : int {
     IDC_SLD_AUTO_HIDE    = 2107,
     IDC_SLD_TRAIL_NODES  = 2108,
 
-    IDC_CHK_FOLLOW_DIR   = 2200,
+    IDC_CHK_PHYSICS_BLUR = 2200,
     IDC_CHK_DIR_RECOVER  = 2201,
     IDC_CHK_CLICK_PULSE  = 2202,
     IDC_CHK_HIDE_ARROW   = 2203,
     IDC_CHK_FULLSCREEN   = 2204,
     IDC_CHK_AUTOSTART    = 2205,
+    IDC_CHK_HIDE_TRAY    = 2206,
+    IDC_BTN_UIACCESS     = 2210,
 
     IDC_BTN_RESET        = 2300,
     IDC_BTN_OPEN_JSON    = 2301,
@@ -79,7 +81,6 @@ bool GetCheck(HWND chk) {
 } // namespace
 
 SettingsUI::SettingsUI() {
-    // Seed pleasant palette presets for Windows ChooseColorW custom slots
     const COLORREF defaults[16] = {
         RGB(220, 228, 240), RGB(126, 200, 255), RGB(255, 102, 178), RGB(110, 235, 195),
         RGB(168, 130, 255), RGB(255, 192, 92),  RGB(255, 96, 96),   RGB(34, 38, 48),
@@ -114,6 +115,7 @@ void SettingsUI::ShowOrFocus(
     bool enabled,
     const AppConfig& cfg,
     bool autoStart,
+    bool uiAccessActive,
     const SettingsCallbacks& callbacks) {
 
     hInstance_ = hInstance;
@@ -121,9 +123,10 @@ void SettingsUI::ShowOrFocus(
     currentEnabled_ = enabled;
     currentCfg_ = cfg;
     currentAutoStart_ = autoStart;
+    currentUIAccess_ = uiAccessActive;
 
     if (hwnd_ && IsWindow(hwnd_)) {
-        SyncFromState(enabled, cfg, autoStart);
+        SyncFromState(enabled, cfg, autoStart, uiAccessActive);
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
         ShowWindow(hwnd_, SW_SHOW);
         SetForegroundWindow(hwnd_);
@@ -146,7 +149,6 @@ void SettingsUI::ShowOrFocus(
     wc.lpszClassName = kSettingsClassName;
     RegisterClassExW(&wc);
 
-    // Determine monitor DPI under current mouse cursor so initial window opens crisp & centered there
     POINT pt{};
     GetCursorPos(&pt);
     HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -159,9 +161,8 @@ void SettingsUI::ShowOrFocus(
     ReleaseDC(nullptr, hdc);
     if (dpi_ < 96) dpi_ = 96;
 
-    // Create temporary hidden window first to query exact Per-Monitor DPI, or use monitor scale directly
     const int clientW_dip = 540;
-    const int clientH_dip = 688;
+    const int clientH_dip = 678;
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD exStyle = WS_EX_APPWINDOW;
 
@@ -169,8 +170,8 @@ void SettingsUI::ShowOrFocus(
     AdjustWindowRectEx(&wr, style, FALSE, exStyle);
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
-    int posX = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - winW) / 2;
-    int posY = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - winH) / 2;
+    int posX = std::max(mi.rcWork.left + 8, mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - winW) / 2);
+    int posY = std::max(mi.rcWork.top + 8,  mi.rcWork.top  + ((mi.rcWork.bottom - mi.rcWork.top) - winH) / 2);
 
     hwnd_ = CreateWindowExW(
         exStyle,
@@ -181,7 +182,6 @@ void SettingsUI::ShowOrFocus(
         nullptr, nullptr, hInstance_, this);
     if (!hwnd_) return;
 
-    // Re-adjust cleanly if window landed on a different-DPI monitor
     UINT actualDpi = GetDpiForWindow(hwnd_);
     if (actualDpi >= 96 && actualDpi != dpi_) {
         dpi_ = actualDpi;
@@ -211,7 +211,6 @@ void SettingsUI::ShowOrFocus(
     CreateControls(hwnd_);
     PopulateFromState();
 
-    // Subtle Win11 rounded window corners (safe no-op on Win10)
     DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd_, 33, &cornerPref, sizeof(cornerPref));
 
@@ -233,72 +232,78 @@ void SettingsUI::CreateControls(HWND hwnd) {
     };
 
     // --- Header Bar ---
-    addCtrl(L"STATIC", L"FluidCursor", SS_LEFT, 18, 14, 150, 26, 0, fontTitle_);
-    chkEnabled_ = addCtrl(L"BUTTON", L"启用动态变形特效 (Ctrl+Alt+M)", BS_AUTOCHECKBOX | WS_TABSTOP, 180, 16, 225, 22, IDC_CHK_ENABLED, fontBold_);
-    addCtrl(L"STATIC", L"修改即时生效", SS_RIGHT, 415, 18, 105, 20, 0, fontRegular_);
+    addCtrl(L"STATIC", L"FluidCursor", SS_LEFT, 18, 12, 150, 24, 0, fontTitle_);
+    chkEnabled_ = addCtrl(L"BUTTON", L"启用动态变形特效 (Ctrl+Alt+M)", BS_AUTOCHECKBOX | WS_TABSTOP, 180, 14, 225, 22, IDC_CHK_ENABLED, fontBold_);
+    addCtrl(L"STATIC", L"修改即时生效", SS_RIGHT, 415, 16, 105, 18, 0, fontRegular_);
 
     // --- Section 1: Appearance & Custom HEX Colors ---
-    addCtrl(L"BUTTON", L"外观主题与自定义样式", BS_GROUPBOX, 16, 48, 508, 128, 0, fontBold_);
+    addCtrl(L"BUTTON", L"外观主题与自定义样式", BS_GROUPBOX, 16, 42, 508, 126, 0, fontBold_);
 
-    addCtrl(L"STATIC", L"颜色主题", SS_LEFT, 32, 72, 140, 18, 0, fontRegular_);
-    addCtrl(L"STATIC", L"指针样式", SS_LEFT, 196, 72, 140, 18, 0, fontRegular_);
-    addCtrl(L"STATIC", L"拖尾样式", SS_LEFT, 360, 72, 140, 18, 0, fontRegular_);
+    addCtrl(L"STATIC", L"颜色主题", SS_LEFT, 32, 64, 140, 18, 0, fontRegular_);
+    addCtrl(L"STATIC", L"指针样式", SS_LEFT, 196, 64, 140, 18, 0, fontRegular_);
+    addCtrl(L"STATIC", L"拖尾样式", SS_LEFT, 360, 64, 140, 18, 0, fontRegular_);
 
-    cmbPreset_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 32, 92, 152, 160, IDC_CMB_PRESET, fontRegular_);
+    cmbPreset_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 32, 84, 152, 160, IDC_CMB_PRESET, fontRegular_);
     const wchar_t* presets[] = { L"极简雾白", L"Skydive 冰蓝", L"墨曜暗灰", L"极轻幽影", L"自定义 HEX" };
     for (const wchar_t* s : presets) SendMessageW(cmbPreset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
-    cmbCursorStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 196, 92, 152, 160, IDC_CMB_CURSOR_STYLE, fontRegular_);
+    cmbCursorStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 196, 84, 152, 160, IDC_CMB_CURSOR_STYLE, fontRegular_);
     const wchar_t* cStyles[] = { L"Skydive 圆角无柄", L"经典带柄锐角", L"osu! 圆环准星", L"极简悬浮光点" };
     for (const wchar_t* s : cStyles) SendMessageW(cmbCursorStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
-    cmbTrailStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 360, 92, 148, 160, IDC_CMB_TRAIL_STYLE, fontRegular_);
-    const wchar_t* tStyles[] = { L"液态彗星流光", L"霓虹辉光丝带", L"osu! 光点尾迹", L"极细轻盈丝线" };
+    cmbTrailStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 360, 84, 148, 180, IDC_CMB_TRAIL_STYLE, fontRegular_);
+    const wchar_t* tStyles[] = { L"液态彗星流光", L"霓虹辉光丝带", L"osu! 光点尾迹", L"极细轻盈丝线", L"流体虹彩涡流" };
     for (const wchar_t* s : tStyles) SendMessageW(cmbTrailStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
-    addCtrl(L"STATIC", L"自定义调色（点击自动启用自定义主题）：", SS_LEFT, 32, 126, 260, 18, 0, fontRegular_);
-    btnColorMain_   = addCtrl(L"BUTTON", L"主体色", BS_OWNERDRAW | WS_TABSTOP, 32, 144, 152, 24, IDC_BTN_COLOR_MAIN, fontRegular_);
-    btnColorAccent_ = addCtrl(L"BUTTON", L"光晕色", BS_OWNERDRAW | WS_TABSTOP, 196, 144, 152, 24, IDC_BTN_COLOR_ACCENT, fontRegular_);
-    btnColorTrail_  = addCtrl(L"BUTTON", L"拖尾色", BS_OWNERDRAW | WS_TABSTOP, 360, 144, 148, 24, IDC_BTN_COLOR_TRAIL, fontRegular_);
+    addCtrl(L"STATIC", L"自定义调色（点击自动启用自定义主题）：", SS_LEFT, 32, 118, 260, 18, 0, fontRegular_);
+    btnColorMain_   = addCtrl(L"BUTTON", L"主体色", BS_OWNERDRAW | WS_TABSTOP, 32, 136, 152, 24, IDC_BTN_COLOR_MAIN, fontRegular_);
+    btnColorAccent_ = addCtrl(L"BUTTON", L"光晕色", BS_OWNERDRAW | WS_TABSTOP, 196, 136, 152, 24, IDC_BTN_COLOR_ACCENT, fontRegular_);
+    btnColorTrail_  = addCtrl(L"BUTTON", L"拖尾色", BS_OWNERDRAW | WS_TABSTOP, 360, 136, 148, 24, IDC_BTN_COLOR_TRAIL, fontRegular_);
 
     // --- Section 2: Feel, Morph & Performance Sliders ---
-    addCtrl(L"BUTTON", L"手感、变形与性能调节（拖动滑块实时预览）", BS_GROUPBOX, 16, 186, 508, 322, 0, fontBold_);
+    addCtrl(L"BUTTON", L"手感、变形与性能调节（拖动滑块实时预览）", BS_GROUPBOX, 16, 176, 508, 280, 0, fontBold_);
 
     auto addSlider = [&](int rowIdx, const wchar_t* label, int id, int minV, int maxV, int page) -> SliderRow {
-        int y = 212 + rowIdx * 32;
-        addCtrl(L"STATIC", label, SS_LEFT, 32, y + 3, 128, 20, 0, fontRegular_);
-        HWND sld = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 162, y, 256, 26, id, fontRegular_);
+        int y = 198 + rowIdx * 28;
+        addCtrl(L"STATIC", label, SS_LEFT, 32, y + 3, 128, 18, 0, fontRegular_);
+        HWND sld = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 162, y, 256, 24, id, fontRegular_);
         InitTrackBar(sld, minV, maxV, page);
-        HWND val = addCtrl(L"STATIC", L"", SS_RIGHT, 422, y + 3, 86, 20, 0, fontBold_);
+        HWND val = addCtrl(L"STATIC", L"", SS_RIGHT, 422, y + 3, 86, 18, 0, fontBold_);
         return { sld, val };
     };
 
-    sldArrowSize_    = addSlider(0, L"指针大小",     IDC_SLD_ARROW_SIZE,  12, 56, 4);
-    sldTrailWidth_   = addSlider(1, L"拖尾粗细",     IDC_SLD_TRAIL_WIDTH, 3,  32, 2);
+    sldArrowSize_    = addSlider(0, L"指针大小",     IDC_SLD_ARROW_SIZE,  12, 56,  4);
+    sldTrailWidth_   = addSlider(1, L"拖尾粗细",     IDC_SLD_TRAIL_WIDTH, 3,  32,  2);
     sldTrailDur_     = addSlider(2, L"拖尾时长",     IDC_SLD_TRAIL_DUR,   60, 500, 25);
     sldTrailOpacity_ = addSlider(3, L"拖尾透明度",   IDC_SLD_TRAIL_OPAC,  5,  100, 10);
     sldMorphSpeed_   = addSlider(4, L"变形起步速度", IDC_SLD_MORPH_SPEED, 40, 800, 40);
     sldMorphIn_      = addSlider(5, L"融化过渡时长", IDC_SLD_MORPH_IN,    15, 200, 15);
     sldMorphOut_     = addSlider(6, L"恢复过渡时长", IDC_SLD_MORPH_OUT,   30, 300, 20);
     sldAutoHide_     = addSlider(7, L"静止自动隐藏", IDC_SLD_AUTO_HIDE,   0,  30,  2);
-    sldTrailNodes_   = addSlider(8, L"轨迹精度节点", IDC_SLD_TRAIL_NODES, 12, 48,  4);
+    sldTrailNodes_   = addSlider(8, L"轨迹精度节点", IDC_SLD_TRAIL_NODES, 12, 128, 8);
 
-    // --- Section 3: Interaction & Behavior Toggles ---
-    addCtrl(L"BUTTON", L"交互与安全行为", BS_GROUPBOX, 16, 518, 508, 108, 0, fontBold_);
+    // --- Section 3: Interaction, Tray & System Overlay Coverage ---
+    addCtrl(L"BUTTON", L"交互、托盘与系统界面覆盖", BS_GROUPBOX, 16, 464, 508, 158, 0, fontBold_);
 
-    chkFollowDir_  = addCtrl(L"BUTTON", L"移动时箭头指向移动方向",   BS_AUTOCHECKBOX | WS_TABSTOP, 32,  542, 226, 22, IDC_CHK_FOLLOW_DIR,  fontRegular_);
-    chkDirRecover_ = addCtrl(L"BUTTON", L"顺/逆时针惯性回正动画",    BS_AUTOCHECKBOX | WS_TABSTOP, 32,  568, 226, 22, IDC_CHK_DIR_RECOVER, fontRegular_);
-    chkClickPulse_ = addCtrl(L"BUTTON", L"点击微光波纹反馈",         BS_AUTOCHECKBOX | WS_TABSTOP, 32,  594, 226, 22, IDC_CHK_CLICK_PULSE, fontRegular_);
+    chkPhysicsBlur_ = addCtrl(L"BUTTON", L"物理运动模糊拖尾（按帧位移）",   BS_AUTOCHECKBOX | WS_TABSTOP, 32,  486, 234, 20, IDC_CHK_PHYSICS_BLUR, fontRegular_);
+    chkDirRecover_  = addCtrl(L"BUTTON", L"顺/逆时针惯性回正动画",          BS_AUTOCHECKBOX | WS_TABSTOP, 32,  510, 234, 20, IDC_CHK_DIR_RECOVER,  fontRegular_);
+    chkClickPulse_  = addCtrl(L"BUTTON", L"点击微光波纹反馈",               BS_AUTOCHECKBOX | WS_TABSTOP, 32,  534, 234, 20, IDC_CHK_CLICK_PULSE,  fontRegular_);
 
-    chkHideArrow_  = addCtrl(L"BUTTON", L"移动时隐藏原生指针（融合）", BS_AUTOCHECKBOX | WS_TABSTOP, 276, 542, 236, 22, IDC_CHK_HIDE_ARROW,  fontRegular_);
-    chkFullscreen_ = addCtrl(L"BUTTON", L"全屏游戏/视频自动暂停",    BS_AUTOCHECKBOX | WS_TABSTOP, 276, 568, 236, 22, IDC_CHK_FULLSCREEN,  fontRegular_);
-    chkAutoStart_  = addCtrl(L"BUTTON", L"开机自动启动",             BS_AUTOCHECKBOX | WS_TABSTOP, 276, 594, 236, 22, IDC_CHK_AUTOSTART,   fontRegular_);
+    chkHideArrow_   = addCtrl(L"BUTTON", L"移动时隐藏原生指针（融合）",     BS_AUTOCHECKBOX | WS_TABSTOP, 276, 486, 234, 20, IDC_CHK_HIDE_ARROW,   fontRegular_);
+    chkFullscreen_  = addCtrl(L"BUTTON", L"全屏游戏/视频自动暂停",          BS_AUTOCHECKBOX | WS_TABSTOP, 276, 510, 234, 20, IDC_CHK_FULLSCREEN,   fontRegular_);
+    chkAutoStart_   = addCtrl(L"BUTTON", L"开机自动启动",                   BS_AUTOCHECKBOX | WS_TABSTOP, 276, 534, 234, 20, IDC_CHK_AUTOSTART,    fontRegular_);
+
+    chkHideTray_    = addCtrl(L"BUTTON", L"隐藏托盘图标（按 Ctrl+Alt+S 或再次运行 FluidCursor 打开设置）",
+                              BS_AUTOCHECKBOX | WS_TABSTOP, 32, 558, 476, 20, IDC_CHK_HIDE_TRAY, fontRegular_);
+
+    btnUIAccess_    = addCtrl(L"BUTTON", L"启用系统界面覆盖（覆盖开始菜单 / 控制栏 / 系统输入法）",
+                              BS_PUSHBUTTON | WS_TABSTOP, 32, 584, 476, 28, IDC_BTN_UIACCESS, fontBold_);
 
     // --- Footer Action Buttons ---
-    addCtrl(L"BUTTON", L"恢复默认",       BS_PUSHBUTTON | WS_TABSTOP, 16,  640, 88,  30, IDC_BTN_RESET,       fontRegular_);
-    addCtrl(L"BUTTON", L"打开 JSON",      BS_PUSHBUTTON | WS_TABSTOP, 112, 640, 96,  30, IDC_BTN_OPEN_JSON,   fontRegular_);
-    addCtrl(L"BUTTON", L"重置系统光标",   BS_PUSHBUTTON | WS_TABSTOP, 216, 640, 108, 30, IDC_BTN_RESTORE_CUR, fontRegular_);
-    addCtrl(L"BUTTON", L"关闭",           BS_DEFPUSHBUTTON | WS_TABSTOP, 434, 640, 90, 30, IDC_BTN_CLOSE,    fontBold_);
+    addCtrl(L"BUTTON", L"恢复默认",       BS_PUSHBUTTON | WS_TABSTOP, 16,  634, 88,  30, IDC_BTN_RESET,       fontRegular_);
+    addCtrl(L"BUTTON", L"打开 JSON",      BS_PUSHBUTTON | WS_TABSTOP, 112, 634, 96,  30, IDC_BTN_OPEN_JSON,   fontRegular_);
+    addCtrl(L"BUTTON", L"重置系统光标",   BS_PUSHBUTTON | WS_TABSTOP, 216, 634, 108, 30, IDC_BTN_RESTORE_CUR, fontRegular_);
+    addCtrl(L"BUTTON", L"关闭",           BS_DEFPUSHBUTTON | WS_TABSTOP, 434, 634, 90, 30, IDC_BTN_CLOSE,    fontBold_);
 }
 
 void SettingsUI::PopulateFromState() {
@@ -318,14 +323,23 @@ void SettingsUI::PopulateFromState() {
     SetTrackPos(sldMorphIn_.slider, static_cast<int>(std::lround(currentCfg_.morphInMs)));
     SetTrackPos(sldMorphOut_.slider, static_cast<int>(std::lround(currentCfg_.morphOutMs)));
     SetTrackPos(sldAutoHide_.slider, static_cast<int>(std::lround(std::min(currentCfg_.autoHideDelaySec, 30.0f))));
-    SetTrackPos(sldTrailNodes_.slider, std::clamp(currentCfg_.maxTrailNodes, 12, 48));
+    SetTrackPos(sldTrailNodes_.slider, std::clamp(currentCfg_.maxTrailNodes, 12, 128));
 
-    SetCheck(chkFollowDir_, currentCfg_.followMoveDirection);
+    SetCheck(chkPhysicsBlur_, currentCfg_.physicsMotionBlur);
     SetCheck(chkDirRecover_, currentCfg_.directionalRecovery);
     SetCheck(chkClickPulse_, currentCfg_.clickPulse);
     SetCheck(chkHideArrow_, currentCfg_.hideSystemArrow);
     SetCheck(chkFullscreen_, currentCfg_.pauseInFullscreen);
     SetCheck(chkAutoStart_, currentAutoStart_);
+    SetCheck(chkHideTray_, currentCfg_.hideTrayIcon);
+
+    if (btnUIAccess_) {
+        SetWindowTextW(
+            btnUIAccess_,
+            currentUIAccess_
+                ? L"已启用系统界面覆盖 (UIAccess 生效中 · 点击一键卸载)"
+                : L"一键启用系统界面覆盖（覆盖开始菜单 / 控制栏 / 系统输入法）");
+    }
 
     UpdateSliderValueLabels();
     InvalidateRect(btnColorMain_, nullptr, TRUE);
@@ -335,10 +349,11 @@ void SettingsUI::PopulateFromState() {
     suppressEvents_ = false;
 }
 
-void SettingsUI::SyncFromState(bool enabled, const AppConfig& cfg, bool autoStart) {
+void SettingsUI::SyncFromState(bool enabled, const AppConfig& cfg, bool autoStart, bool uiAccessActive) {
     currentEnabled_ = enabled;
     currentCfg_ = cfg;
     currentAutoStart_ = autoStart;
+    currentUIAccess_ = uiAccessActive;
     if (hwnd_ && IsWindow(hwnd_)) {
         PopulateFromState();
     }
@@ -389,7 +404,7 @@ void SettingsUI::ReadControlsAndNotify(bool saveToDisk) {
     if (cSel >= 0 && cSel <= 3) currentCfg_.cursorStyle = static_cast<CursorStyle>(cSel);
 
     int tSel = static_cast<int>(SendMessageW(cmbTrailStyle_, CB_GETCURSEL, 0, 0));
-    if (tSel >= 0 && tSel <= 3) currentCfg_.trailStyle = static_cast<TrailStyle>(tSel);
+    if (tSel >= 0 && tSel <= 4) currentCfg_.trailStyle = static_cast<TrailStyle>(tSel);
 
     currentCfg_.arrowSize        = static_cast<float>(GetTrackPos(sldArrowSize_.slider));
     currentCfg_.trailWidth       = static_cast<float>(GetTrackPos(sldTrailWidth_.slider));
@@ -402,11 +417,12 @@ void SettingsUI::ReadControlsAndNotify(bool saveToDisk) {
     currentCfg_.autoHideDelaySec = static_cast<float>(GetTrackPos(sldAutoHide_.slider));
     currentCfg_.maxTrailNodes    = GetTrackPos(sldTrailNodes_.slider);
 
-    currentCfg_.followMoveDirection = GetCheck(chkFollowDir_);
+    currentCfg_.physicsMotionBlur   = GetCheck(chkPhysicsBlur_);
     currentCfg_.directionalRecovery = GetCheck(chkDirRecover_);
     currentCfg_.clickPulse          = GetCheck(chkClickPulse_);
     currentCfg_.hideSystemArrow     = GetCheck(chkHideArrow_);
     currentCfg_.pauseInFullscreen   = GetCheck(chkFullscreen_);
+    currentCfg_.hideTrayIcon        = GetCheck(chkHideTray_);
 
     ConfigManager::ClampConfig(currentCfg_);
     UpdateSliderValueLabels();
@@ -440,7 +456,6 @@ void SettingsUI::PickColorForButton(int ctrlId) {
         else if (ctrlId == IDC_BTN_COLOR_ACCENT) currentCfg_.customAccentHex = hex;
         else if (ctrlId == IDC_BTN_COLOR_TRAIL)  currentCfg_.customTrailHex = hex;
 
-        // Automatically switch to Custom HEX theme so picked color previews immediately!
         currentCfg_.preset = ThemePreset::Custom;
         PopulateFromState();
         if (callbacks_.onConfigChanged) {
@@ -481,7 +496,6 @@ void SettingsUI::DrawColorButton(const DRAWITEMSTRUCT* dis) {
     DeleteObject(fillBr);
     DeleteObject(borderPen);
 
-    // Draw color swatch square on left
     int pad = S(4);
     int sq = std::max(S(14), static_cast<int>(rc.bottom - rc.top) - pad * 2);
     RECT swRc{ rc.left + pad + S(2), rc.top + pad, rc.left + pad + S(2) + sq, rc.top + pad + sq };
@@ -495,7 +509,6 @@ void SettingsUI::DrawColorButton(const DRAWITEMSTRUCT* dis) {
     DeleteObject(swBr);
     DeleteObject(swPen);
 
-    // Draw text label
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, RGB(32, 38, 48));
     HGDIOBJ oldFont = SelectObject(hdc, fontRegular_);
@@ -576,13 +589,17 @@ LRESULT SettingsUI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             ReadControlsAndNotify(true);
             return 0;
         }
-        if ((id == IDC_CHK_FOLLOW_DIR || id == IDC_CHK_DIR_RECOVER || id == IDC_CHK_CLICK_PULSE ||
-             id == IDC_CHK_HIDE_ARROW || id == IDC_CHK_FULLSCREEN) && code == BN_CLICKED) {
+        if ((id == IDC_CHK_PHYSICS_BLUR || id == IDC_CHK_DIR_RECOVER || id == IDC_CHK_CLICK_PULSE ||
+             id == IDC_CHK_HIDE_ARROW || id == IDC_CHK_FULLSCREEN || id == IDC_CHK_HIDE_TRAY) && code == BN_CLICKED) {
             ReadControlsAndNotify(true);
             return 0;
         }
         if ((id == IDC_BTN_COLOR_MAIN || id == IDC_BTN_COLOR_ACCENT || id == IDC_BTN_COLOR_TRAIL) && code == BN_CLICKED) {
             PickColorForButton(id);
+            return 0;
+        }
+        if (id == IDC_BTN_UIACCESS && code == BN_CLICKED) {
+            if (callbacks_.onToggleUIAccess) callbacks_.onToggleUIAccess();
             return 0;
         }
         if (id == IDC_BTN_RESET && code == BN_CLICKED) {

@@ -15,10 +15,11 @@
   "pauseInFullscreen": true,
   "clickPulse": true,
   "directionalRecovery": true,
-  "followMoveDirection": false,
+  "physicsMotionBlur": false,
+  "hideTrayIcon": false,
   "glowStrength": 0.18,
   "autoHideDelaySec": 0.00,
-  "maxTrailNodes": 28,
+  "maxTrailNodes": 48,
   "customColor": "#DCE4F0",
   "customAccent": "#7EC8FF",
   "customTrailColor": ""
