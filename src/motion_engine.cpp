@@ -646,7 +646,7 @@ MotionSnapshot MotionEngine::Step(
     snap.arrowAngle = renderAngle_;
     snap.speedDip = smoothSpeedDip_;
     if (cfg.slashEffect && snap.trail.size() >= 2) {
-        snap.slash = SmoothStep(cfg.morphFullSpeed * 0.85f, cfg.morphFullSpeed * 1.65f, smoothSpeedDip_)
+        snap.slash = SmoothStep(cfg.morphFullSpeed * 0.75f, cfg.morphFullSpeed * 2.75f, smoothSpeedDip_)
                    * SmoothStep(0.12f, 0.70f, morph_);
     }
     snap.clickScale = clickScale_ * shapeBreathScale;

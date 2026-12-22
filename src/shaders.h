@@ -504,10 +504,13 @@ float EvalUnifiedCursorSDF(
 )HLSL";
 
 inline constexpr const char* kSlashHLSL = R"HLSL(
-float BladeCoverage(float distancePx, float alpha, float dpi)
+float BladeCoverage(float distancePx, float radius, float alpha, float dpi)
 {
-    float width = (0.38 + 0.96 * alpha) * dpi;
-    return (1.0 - smoothstep(0.0, width + 0.55, distancePx)) * sqrt(saturate(alpha));
+    // Soft center and feathered shoulders follow the local trail width. Keep a
+    // subpixel floor only at the thin end of the taper.
+    float width = max(0.42 * dpi, radius * lerp(0.32, 0.97, slashParams.z));
+    float profile = 1.0 - smoothstep(0.0, width + 0.35, distancePx);
+    return profile * sqrt(saturate(alpha));
 }
 
 // Round the leading edge inside the cursor. Only the trailing half stretches
@@ -639,7 +642,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 if (slashParams.z > 0.0 && i + 1 < nBeads)
                 {
                     float spine = sdSegment(pix, nd.xy, trailNodes[i + 1].xy);
-                    blade = max(blade, BladeCoverage(spine, nd.w, dpi));
+                    blade = max(blade, BladeCoverage(spine, nd.z * 0.65, nd.w, dpi));
                 }
                 float beadR = nd.z * 1.05;
                 float2 dp = pix - nd.xy;
@@ -700,7 +703,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 float2 perpVec = pa - ba * h;
                 float dRaw = length(perpVec);
                 if (slashParams.z > 0.0)
-                    blade = max(blade, BladeCoverage(dRaw, aSeg, dpi));
+                    blade = max(blade, BladeCoverage(dRaw, rSeg, aSeg, dpi));
 
                 if (trailStyle == 4)
                 {
