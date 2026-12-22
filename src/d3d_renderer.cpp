@@ -270,6 +270,10 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
         // overlay as a fullscreen app (prevents blocking auto-hide taskbar & notifications!).
         SetPropW(hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
 
+        // Taskbar thumbnail Peek can fade even a topmost window without changing its Z-order.
+        const BOOL excludeFromPeek = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &excludeFromPeek, sizeof(excludeFromPeek));
+
         // Required for WS_EX_LAYERED windows so DWM composites the DirectComposition visual at full alpha
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
