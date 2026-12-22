@@ -645,7 +645,13 @@ MotionSnapshot MotionEngine::Step(
     snap.morph = morph_;
     snap.arrowAngle = renderAngle_;
     snap.speedDip = smoothSpeedDip_;
-    snap.clickScale = clickScale_ * shapeBreathScale;
+    // The closing fingers provide press feedback. Keep the palm fixed even
+    // during a quick reversal, and retain the click ripple for both hands.
+    const float normalScale = clickScale_ * shapeBreathScale;
+    auto scaleFor = [normalScale](CursorShape s) {
+        return (s == CursorShape::Grab || s == CursorShape::Grabbing) ? 1.0f : normalScale;
+    };
+    snap.clickScale = std::lerp(scaleFor(prevShape_), scaleFor(currShape_), shapeEased);
     snap.clickPulse = clickPulse;
     snap.clickX = clickPulseX_;
     snap.clickY = clickPulseY_;

@@ -127,8 +127,7 @@ inline constexpr const char* kGrabHLSL = R"HLSL(
 float sdGrabShape(float2 rel, float L, float grip)
 {
     float2 p = rel / max(L, 1.0);
-    float palm = sdRoundedBox(p - float2(0.025, 0.110 - 0.068 * grip),
-                              float2(0.330, 0.260), 0.205);
+    float palm = sdRoundedBox(p - float2(0.025, 0.110), float2(0.330, 0.260), 0.205);
     float index = sdSegment(p, float2(-0.222, 0.012),
                             lerp(float2(-0.337, -0.448), float2(-0.234, -0.224), grip)) - 0.084;
     float middle = sdSegment(p, float2(-0.057, -0.030),
@@ -143,7 +142,7 @@ float sdGrabShape(float2 rel, float L, float grip)
     // Both ends finish inside the palm, with no exposed thumb seam.
     float tuck = smoothstep(0.08, 0.93, grip);
     float2 thumbTip = lerp(float2(-0.523, -0.123), float2(-0.102, 0.032), tuck);
-    float2 thumbBase = lerp(float2(-0.175, 0.219), float2(-0.130, 0.150), tuck);
+    float2 thumbBase = float2(-0.175, 0.219);
     float thumb = sdSegment(p, thumbBase, thumbTip) - 0.095;
     hand = smin(hand, thumb, 0.078);
 
