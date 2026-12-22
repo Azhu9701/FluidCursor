@@ -69,7 +69,7 @@ private:
     bool CreateTransparentCursorSlots();
     void SetCursorsHidden(bool hide);
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
-    bool IsFullscreenAppActive() const;
+    bool IsFullscreenAppActive(HWND fg) const;
     bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost);
 
@@ -97,6 +97,7 @@ private:
     ULONGLONG lastZOrderPollMs_ = 0;
     ULONGLONG lastOcclusionChangeMs_ = 0;
     ULONGLONG lastFullscreenCheckMs_ = 0;
+    HWND lastForeground_ = nullptr;
     ULONGLONG lastEmergencyRestoreMs_ = 0;
     ULONGLONG lastRestoreAttemptMs_ = 0;
     ULONGLONG lastLiftAttemptMs_ = 0;
