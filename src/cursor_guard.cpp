@@ -392,6 +392,29 @@ bool IsTaskbarThumbnail(HWND hwnd) {
     return GetClassNameW(hwnd, cls, 64) > 0 && EqualsIgnoreCase(cls, L"TaskListThumbnailWnd");
 }
 
+bool IsNonOccludingTooltip(HWND hwnd) {
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
+    return EqualsIgnoreCase(cls, L"tooltips_class32") ||
+           EqualsIgnoreCase(cls, L"SysShadow");
+}
+
+bool QueryProcessBaseName(HWND hwnd, std::wstring& outName) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[1024]{};
+    DWORD length = static_cast<DWORD>(std::size(path));
+    const BOOL found = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!found || length == 0) return false;
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    outName = slash ? (slash + 1) : path;
+    return !outName.empty();
+}
+
 } // namespace
 
 CursorGuard::CursorGuard() = default;
@@ -618,22 +641,41 @@ bool CursorGuard::IsFullscreenAppActive(HWND fg) const {
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
-    if (wr.left <= mi.rcMonitor.left &&
-        wr.top <= mi.rcMonitor.top &&
-        wr.right >= mi.rcMonitor.right &&
-        wr.bottom >= mi.rcMonitor.bottom) {
+    if (wr.left <= mi.rcMonitor.left + 1 &&
+        wr.top <= mi.rcMonitor.top + 1 &&
+        wr.right >= mi.rcMonitor.right - 1 &&
+        wr.bottom >= mi.rcMonitor.bottom - 1) {
         if (IsWindowCloaked(fg)) return false;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(fg, &pid);
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!process) return true;
-        wchar_t path[1024]{};
-        DWORD length = static_cast<DWORD>(std::size(path));
-        const BOOL found = QueryFullProcessImageNameW(process, 0, path, &length);
-        CloseHandle(process);
-        if (!found) return true;
-        const wchar_t* slash = wcsrchr(path, L'\\');
-        return !IsBrowserProcessName(slash ? slash + 1 : path);
+        std::wstring baseName;
+        if (!QueryProcessBaseName(fg, baseName)) return true;
+        return !IsBrowserProcessName(baseName.c_str());
+    }
+    return false;
+}
+
+bool CursorGuard::IsDisabledProcessForeground(
+    HWND fg,
+    const std::vector<std::string>& disabledProcesses) const {
+    if (disabledProcesses.empty() || !fg || !IsWindowVisible(fg) || IsIconic(fg)) {
+        return false;
+    }
+    std::wstring baseName;
+    if (!QueryProcessBaseName(fg, baseName)) return false;
+
+    std::wstring baseNoExt = baseName;
+    if (baseNoExt.size() > 4 && _wcsicmp(baseNoExt.c_str() + baseNoExt.size() - 4, L".exe") == 0) {
+        baseNoExt.resize(baseNoExt.size() - 4);
+    }
+    for (const auto& entry : disabledProcesses) {
+        if (entry.empty()) continue;
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, entry.c_str(), -1, nullptr, 0);
+        if (wlen <= 1) continue;
+        std::wstring target(static_cast<size_t>(wlen - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, entry.c_str(), -1, target.data(), wlen);
+        if (_wcsicmp(baseName.c_str(), target.c_str()) == 0 ||
+            _wcsicmp(baseNoExt.c_str(), target.c_str()) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -786,8 +828,8 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
 
         if (IsWindowCloaked(w)) continue;
 
-        // Never fight the 2px collapsed auto-hide taskbar trigger strip
-        if (IsCollapsedAutoHideTaskbarStrip(w)) {
+        // Never fight the 2px collapsed auto-hide taskbar trigger strip or transient hover tooltips
+        if (IsCollapsedAutoHideTaskbarStrip(w) || IsNonOccludingTooltip(w)) {
             continue;
         }
 
@@ -830,7 +872,8 @@ CursorGuardState CursorGuard::Update(
     bool pauseInFullscreen,
     bool desktopAccessible,
     POINT cursorPt,
-    const std::vector<HWND>& overlayWindows) {
+    const std::vector<HWND>& overlayWindows,
+    const std::vector<std::string>& disabledProcesses) {
 
     CursorGuardState result{};
     result.mode = CursorControlMode::Suspended;
@@ -847,12 +890,14 @@ CursorGuardState CursorGuard::Update(
     }
 
     const ULONGLONG nowMs = GetTickCount64();
-    if (pauseInFullscreen) {
+    if (pauseInFullscreen || !disabledProcesses.empty()) {
         HWND foreground = GetForegroundWindow();
         if (foreground != lastForeground_ || nowMs - lastFullscreenCheckMs_ >= 250) {
             lastForeground_ = foreground;
             lastFullscreenCheckMs_ = nowMs;
-            cachedFullscreen_ = IsFullscreenAppActive(foreground);
+            cachedFullscreen_ =
+                (pauseInFullscreen && IsFullscreenAppActive(foreground)) ||
+                IsDisabledProcessForeground(foreground, disabledProcesses);
         }
         if (cachedFullscreen_) {
             SetCursorsHidden(false);

@@ -12,16 +12,28 @@
 #include <shellapi.h>
 #include <objbase.h>
 #include <timeapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+#define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 0x1
+#endif
+
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
 #endif
 
 namespace {
@@ -32,6 +44,125 @@ constexpr UINT WM_APP_UPDATE_TRAY      = WM_APP + 20;
 constexpr UINT WM_APP_REFRESH_TOPMOST  = WM_APP + 21;
 constexpr UINT WM_APP_DESTROY_RETIRED  = WM_APP + 22;
 constexpr UINT WM_APP_OPEN_SETTINGS    = WM_APP + 23;
+constexpr UINT WM_APP_SYNC_SYSTEM      = WM_APP + 24;
+constexpr UINT_PTR IDT_REBUILD_OVERLAYS = 9001;
+
+// Explicitly opt out of Windows 11 EcoQoS and Timer-Resolution Throttling.
+// Without this, closing the last visible WS_EX_APPWINDOW (e.g. Settings) causes Win11 to
+// ignore timeBeginPeriod(1) and throttle our render thread timer to 15.6ms (~64Hz stutter)!
+void DisableProcessPowerThrottling() {
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+                      PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    pts.StateMask = 0;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts))) {
+        // Fallback for older Windows 10 builds that do not recognize IGNORE_TIMER_RESOLUTION
+        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        pts.StateMask = 0;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+    }
+}
+
+bool ParseSemverTriplet(const std::string& raw, int out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == 'v' || raw[start] == 'V' || raw[start] == ' ')) ++start;
+    int idx = 0;
+    int val = 0;
+    bool hasDigit = false;
+    for (size_t i = start; i <= raw.size() && idx < 3; ++i) {
+        char c = (i < raw.size()) ? raw[i] : '.';
+        if (c >= '0' && c <= '9') {
+            val = val * 10 + (c - '0');
+            hasDigit = true;
+        } else if (c == '.' || c == '-' || i == raw.size()) {
+            if (!hasDigit) return false;
+            out[idx++] = val;
+            val = 0;
+            hasDigit = false;
+            if (c == '-') break;
+        } else {
+            break;
+        }
+    }
+    return idx >= 2;
+}
+
+bool IsVersionNewer(const std::string& remoteTag, const std::string& localVer) {
+    int r[3]{}, l[3]{};
+    if (!ParseSemverTriplet(remoteTag, r) || !ParseSemverTriplet(localVer, l)) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (r[i] != l[i]) return r[i] > l[i];
+    }
+    return false;
+}
+
+bool FetchLatestGitHubReleaseTag(std::string& outTag) {
+    outTag.clear();
+    HINTERNET hSession = WinHttpOpen(
+        L"FluidCursor/1.5",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (!hSession) return false;
+
+    WinHttpSetTimeouts(hSession, 4000, 4000, 5000, 5000);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect, L"GET", L"/repos/lyfiiu/FluidCursor/releases/latest",
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    bool ok = false;
+    const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+    if (WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hRequest, nullptr)) {
+        DWORD statusCode = 0;
+        DWORD statusSize = sizeof(statusCode);
+        WinHttpQueryHeaders(
+            hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        if (statusCode == 200) {
+            std::string body;
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < 65536) {
+                std::string chunk(avail, '\0');
+                DWORD read = 0;
+                if (!WinHttpReadData(hRequest, chunk.data(), avail, &read) || read == 0) break;
+                chunk.resize(read);
+                body += chunk;
+            }
+            size_t pos = body.find("\"tag_name\"");
+            if (pos != std::string::npos) {
+                pos = body.find(':', pos + 10);
+                if (pos != std::string::npos) {
+                    size_t q1 = body.find('"', pos + 1);
+                    size_t q2 = (q1 != std::string::npos) ? body.find('"', q1 + 1) : std::string::npos;
+                    if (q1 != std::string::npos && q2 != std::string::npos) {
+                        outTag = body.substr(q1 + 1, q2 - q1 - 1);
+                        ok = !outTag.empty();
+                    }
+                }
+            }
+        }
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
 
 struct PendingSample {
     float x;
@@ -101,6 +232,9 @@ public:
             return 0;
         }
 
+        SetProcessShutdownParameters(0x3FF, SHUTDOWN_NORETRY);
+        DisableProcessPowerThrottling();
+
         SpawnCursorGuardian();
 
         wakeEvent_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
@@ -133,8 +267,7 @@ public:
         }
 
         RegisterRawMouseInput();
-        RegisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID,   MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
-        RegisterHotKey(hostHwnd_, HOTKEY_SETTINGS_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
+        ApplyHotkeys(configMgr_->Get());
 
         running_.store(true, std::memory_order_release);
         renderThread_ = std::thread(&AppController::RenderThreadMain, this);
@@ -225,8 +358,72 @@ private:
         return hostHwnd_ != nullptr;
     }
 
+    void ApplyHotkeys(const AppConfig& cfg) {
+        if (!hostHwnd_) return;
+        UnregisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID);
+        UnregisterHotKey(hostHwnd_, HOTKEY_SETTINGS_ID);
+        if (!cfg.enableHotkeys) return;
+
+        UINT mods = 0, vk = 0;
+        if (ConfigManager::ParseHotkeySpec(cfg.toggleHotkey, mods, vk)) {
+            RegisterHotKey(hostHwnd_, HOTKEY_TOGGLE_ID, mods, vk);
+        }
+        if (ConfigManager::ParseHotkeySpec(cfg.settingsHotkey, mods, vk)) {
+            RegisterHotKey(hostHwnd_, HOTKEY_SETTINGS_ID, mods, vk);
+        }
+    }
+
+    void ApplyLiveWindowPolicies(const AppConfig& cfg) {
+        ApplyHotkeys(cfg);
+        D3DRenderer::ApplyCaptureExclusion(activeOverlays_, cfg.excludeFromCapture);
+        ApplyTrayVisibility(cfg);
+    }
+
+    void CheckForUpdatesAsync() {
+        if (updateCheckInFlight_.exchange(true)) return;
+        std::thread([this]() {
+            std::string latestTag;
+            bool ok = FetchLatestGitHubReleaseTag(latestTag);
+            HWND parent = settingsUI_.IsOpen() ? settingsUI_.Handle() : nullptr;
+            if (!ok) {
+                int ans = MessageBoxW(
+                    parent,
+                    L"无法连接到 GitHub Releases 检查更新（请检查网络或代理）。\n\n是否直接在浏览器打开发布页面查看？",
+                    L"检查更新",
+                    MB_YESNO | MB_ICONINFORMATION);
+                if (ans == IDYES) {
+                    ShellExecuteW(nullptr, L"open", L"https://github.com/lyfiiu/FluidCursor/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            } else if (IsVersionNewer(latestTag, kAppVersionA)) {
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, latestTag.c_str(), -1, nullptr, 0);
+                std::wstring wTag(wlen > 1 ? static_cast<size_t>(wlen - 1) : 0, L'\0');
+                if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, latestTag.c_str(), -1, wTag.data(), wlen);
+                std::wstring msg = L"发现新版本 " + wTag + L"（当前版本 v" + kAppVersionW + L"）。\n\n是否前往 GitHub Releases 页面下载最新版？";
+                int ans = MessageBoxW(parent, msg.c_str(), L"发现新版本", MB_YESNO | MB_ICONINFORMATION);
+                if (ans == IDYES) {
+                    ShellExecuteW(nullptr, L"open", L"https://github.com/lyfiiu/FluidCursor/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            } else {
+                std::wstring msg = std::wstring(L"当前已是最新版本（v") + kAppVersionW + L"）。";
+                MessageBoxW(parent, msg.c_str(), L"检查更新", MB_OK | MB_ICONINFORMATION);
+            }
+            updateCheckInFlight_.store(false);
+        }).detach();
+    }
+
+    void ScheduleOverlayRebuildDebounced() {
+        if (hostHwnd_) {
+            SetTimer(hostHwnd_, IDT_REBUILD_OVERLAYS, 260, nullptr);
+        }
+    }
+
     void RebuildOverlayWindowsOnMainThread() {
-        auto fresh = D3DRenderer::CreateOverlayWindows(hInstance_);
+        bool excludeCapture = false;
+        {
+            std::lock_guard<std::mutex> lk(configMutex_);
+            excludeCapture = configMgr_->Get().excludeFromCapture;
+        }
+        auto fresh = D3DRenderer::CreateOverlayWindows(hInstance_, excludeCapture);
         {
             std::lock_guard<std::mutex> lk(overlayMutex_);
             for (const auto& old : activeOverlays_) {
@@ -371,7 +568,7 @@ private:
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->UpdateConfig(nextCfg, saveToDisk);
             }
-            ApplyTrayVisibility(nextCfg);
+            ApplyLiveWindowPolicies(nextCfg);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
         };
@@ -393,7 +590,7 @@ private:
                 configMgr_->ResetToDefaults();
                 fresh = configMgr_->Get();
             }
-            ApplyTrayVisibility(fresh);
+            ApplyLiveWindowPolicies(fresh);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             SyncSettingsWindow();
@@ -409,6 +606,14 @@ private:
         };
         cb.onToggleUIAccess = [this]() {
             PromptToggleUIAccess();
+        };
+        cb.onCheckUpdates = [this]() {
+            CheckForUpdatesAsync();
+        };
+        cb.onSettingsClosed = [this]() {
+            // Re-assert non-throttled timer resolution after closing the last visible APPWINDOW
+            DisableProcessPowerThrottling();
+            SetEvent(wakeEvent_);
         };
 
         settingsUI_.ShowOrFocus(
@@ -456,11 +661,13 @@ private:
         case CMD_PRESET_SKYDIVE:
         case CMD_PRESET_OBSIDIAN:
         case CMD_PRESET_PURE:
+        case CMD_PRESET_INVERT:
         case CMD_PRESET_CUSTOM: {
             ThemePreset nextPreset = ThemePreset::Mist;
             if (cmd == CMD_PRESET_SKYDIVE) nextPreset = ThemePreset::Skydive;
             else if (cmd == CMD_PRESET_OBSIDIAN) nextPreset = ThemePreset::Obsidian;
             else if (cmd == CMD_PRESET_PURE) nextPreset = ThemePreset::Pure;
+            else if (cmd == CMD_PRESET_INVERT) nextPreset = ThemePreset::Invert;
             else if (cmd == CMD_PRESET_CUSTOM) nextPreset = ThemePreset::Custom;
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
@@ -522,15 +729,6 @@ private:
             SetEvent(wakeEvent_);
             break;
         }
-        case CMD_TOGGLE_HIDE_ARROW:
-            {
-                std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->Mutable().hideSystemArrow = !configMgr_->Get().hideSystemArrow;
-                configMgr_->Save();
-            }
-            configDirty_.store(true, std::memory_order_release);
-            SetEvent(wakeEvent_);
-            break;
         case CMD_TOGGLE_PHYSICS_BLUR:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
@@ -540,15 +738,67 @@ private:
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
-        case CMD_TOGGLE_DIR_RECOVER:
+        case CMD_TOGGLE_SHAKE_LOCATE:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->Mutable().directionalRecovery = !configMgr_->Get().directionalRecovery;
+                configMgr_->Mutable().shakeToLocate = !configMgr_->Get().shakeToLocate;
                 configMgr_->Save();
             }
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
+        case CMD_TOGGLE_EXCLUDE_CAPTURE:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().excludeFromCapture = !configMgr_->Get().excludeFromCapture;
+                configMgr_->Save();
+                cfgForTray = configMgr_->Get();
+            }
+            ApplyLiveWindowPolicies(cfgForTray);
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_HOTKEYS:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().enableHotkeys = !configMgr_->Get().enableHotkeys;
+                configMgr_->Save();
+                cfgForTray = configMgr_->Get();
+            }
+            ApplyLiveWindowPolicies(cfgForTray);
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_SPEED_COLORS:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().speedColors = !configMgr_->Get().speedColors;
+                configMgr_->Save();
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_SLASH_EFFECT:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().slashEffect = !configMgr_->Get().slashEffect;
+                configMgr_->Save();
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_SPARKS:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().sparkParticles = !configMgr_->Get().sparkParticles;
+                configMgr_->Save();
+            }
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_CHECK_UPDATES:
+            CheckForUpdatesAsync();
+            return;
         case CMD_TOGGLE_CLICK_PULSE:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
@@ -666,7 +916,7 @@ private:
                 std::lock_guard<std::mutex> lk(configMutex_);
                 cfgCopy = configMgr_->Get();
             }
-            ApplyTrayVisibility(cfgCopy);
+            ApplyLiveWindowPolicies(cfgCopy);
             SyncSettingsWindow();
             return 0;
         }
@@ -683,21 +933,30 @@ private:
             DestroyRetiredOverlaysOnMainThread();
             return 0;
 
+        case WM_TIMER:
+            if (wParam == IDT_REBUILD_OVERLAYS) {
+                KillTimer(hwnd, IDT_REBUILD_OVERLAYS);
+                RebuildOverlayWindowsOnMainThread();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
         case WM_SETTINGCHANGE:
             if (wParam == SPI_SETWORKAREA ||
                 (lParam && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"TraySettings") == 0)) {
-                RebuildOverlayWindowsOnMainThread();
+                ScheduleOverlayRebuildDebounced();
             }
             return 0;
 
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
-            RebuildOverlayWindowsOnMainThread();
+            ScheduleOverlayRebuildDebounced();
             return 0;
 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                RebuildOverlayWindowsOnMainThread();
+                DisableProcessPowerThrottling();
+                ScheduleOverlayRebuildDebounced();
             }
             return TRUE;
 
@@ -748,6 +1007,7 @@ private:
     }
 
     void RenderThreadMain() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         timeBeginPeriod(1);
 
@@ -875,7 +1135,8 @@ private:
                 activeCfg.pauseInFullscreen,
                 desktopAccessible,
                 curPt,
-                overlays);
+                overlays,
+                activeCfg.disabledProcesses);
 
             const bool visible = (guard.mode != CursorControlMode::Suspended);
             const bool showCursorShape = (guard.mode == CursorControlMode::CustomCursorAndTrail);
@@ -1009,12 +1270,35 @@ private:
     std::atomic<bool> userEnabled_{ true };
     std::atomic<bool> menuOpen_{ false };
     std::atomic<bool> configDirty_{ false };
+    std::atomic<bool> updateCheckInFlight_{ false };
 
     std::thread renderThread_;
 };
 
-LONG WINAPI CrashHandler(EXCEPTION_POINTERS*) {
+LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
     fc::CursorGuard::EmergencyRestoreSystemCursors();
+    if (ep && ep->ExceptionRecord) {
+        wchar_t exePath[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+            std::wstring logPath(exePath);
+            size_t slash = logPath.find_last_of(L"\\/");
+            logPath = (slash == std::wstring::npos ? L"." : logPath.substr(0, slash)) + L"\\FluidCursor_crash.log";
+            std::ofstream ofs(logPath, std::ios::app);
+            if (ofs.is_open()) {
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                char buf[256]{};
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "[%04u-%02u-%02u %02u:%02u:%02u] FluidCursor v%s crash: code=0x%08lX addr=%p\n",
+                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                    fc::kAppVersionA,
+                    ep->ExceptionRecord->ExceptionCode,
+                    ep->ExceptionRecord->ExceptionAddress);
+                ofs << buf;
+            }
+        }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

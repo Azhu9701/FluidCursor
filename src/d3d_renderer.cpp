@@ -70,27 +70,43 @@ struct AutoHideTaskbarInfo {
     HMONITOR hMon = nullptr;
 };
 
-// Called ONLY on the main UI thread when building overlays (never on render thread).
-// Detects Windows auto-hide taskbar so we can leave 1px edge clearance and never obstruct
-// the hidden taskbar's edge-hover pop-out trigger when another app is maximized!
+// Pure local Win32 check (ZERO Explorer/Shell RPC such as SHAppBarMessage, which can block
+// the main UI thread when installers or voice overlays exit and stall explorer.exe!).
+// Detects auto-hide taskbar edge purely via Shell_TrayWnd geometry vs monitor bounds.
 AutoHideTaskbarInfo QueryAutoHideTaskbar() {
     AutoHideTaskbarInfo info{};
-    APPBARDATA abd{};
-    abd.cbSize = sizeof(abd);
-    UINT_PTR state = SHAppBarMessage(ABM_GETSTATE, &abd);
-    if ((state & ABS_AUTOHIDE) == 0) {
+    HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tb) return info;
+
+    HMONITOR mon = MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT tbRc{};
+    if (!GetMonitorInfoW(mon, &mi) || !GetWindowRect(tb, &tbRc)) {
         return info;
     }
+
+    const bool workEqualsMonitor =
+        (mi.rcWork.left == mi.rcMonitor.left) &&
+        (mi.rcWork.top == mi.rcMonitor.top) &&
+        (mi.rcWork.right == mi.rcMonitor.right) &&
+        (mi.rcWork.bottom == mi.rcMonitor.bottom);
+    const LONG tbW = tbRc.right - tbRc.left;
+    const LONG tbH = tbRc.bottom - tbRc.top;
+    if (!workEqualsMonitor && tbW > 8 && tbH > 8) {
+        return info;
+    }
+
     info.enabled = true;
-    abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) {
-        info.edge = abd.uEdge;
-        if (abd.hWnd) {
-            info.hMon = MonitorFromWindow(abd.hWnd, MONITOR_DEFAULTTONEAREST);
-        } else {
-            POINT c{ (abd.rc.left + abd.rc.right) / 2, (abd.rc.top + abd.rc.bottom) / 2 };
-            info.hMon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
-        }
+    info.hMon = mon;
+    const LONG monW = mi.rcMonitor.right - mi.rcMonitor.left;
+    const LONG monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    const LONG cx = (tbRc.left + tbRc.right) / 2;
+    const LONG cy = (tbRc.top + tbRc.bottom) / 2;
+    if (tbH < tbW) {
+        info.edge = (cy < mi.rcMonitor.top + monH / 2) ? ABE_TOP : ABE_BOTTOM;
+    } else {
+        info.edge = (cx < mi.rcMonitor.left + monW / 2) ? ABE_LEFT : ABE_RIGHT;
     }
     return info;
 }
@@ -181,7 +197,7 @@ bool D3DRenderer::RegisterOverlayClass(HINSTANCE hInstance) {
     return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInstance) {
+std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInstance, bool excludeFromCapture) {
     struct MonEntry {
         HMONITOR hMon;
         RECT rect;
@@ -227,9 +243,11 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
                           WS_EX_NOACTIVATE;
 
     for (auto entry : found) {
-        // When Windows auto-hide taskbar is enabled, leave a 1px clearance along the hidden
-        // taskbar edge so Shell's RudeWindowManager NEVER classifies FluidCursorOverlay as
-        // a fullscreen window and the 1px taskbar unhide hover trigger works 100% reliably!
+        // Always inset every monitor overlay by 1px (along the auto-hide taskbar edge when active,
+        // or the bottom edge otherwise). This accomplishes two critical stability guarantees:
+        //  1) Shell's RudeWindowManager NEVER classifies FluidCursorOverlay as fullscreen (auto-hide taskbar works 100%).
+        //  2) Windows DWM / Optimus / AMD MPO drivers NEVER promote this transparent overlay into
+        //     Fullscreen Independent Flip / MPO plane, preventing black-screen lockups on mixed-DPI laptops!
         if (autoHideTb.enabled && (autoHideTb.hMon == nullptr || autoHideTb.hMon == entry.hMon)) {
             switch (autoHideTb.edge) {
             case ABE_TOP:    entry.rect.top    += 1; break;
@@ -238,6 +256,8 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
             case ABE_BOTTOM:
             default:         entry.rect.bottom -= 1; break;
             }
+        } else {
+            entry.rect.bottom -= 1;
         }
 
         const int width = entry.rect.right - entry.rect.left;
@@ -274,6 +294,14 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
         const BOOL excludeFromPeek = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &excludeFromPeek, sizeof(excludeFromPeek));
 
+        // Optional: exclude overlay cursor from screenshots & screen capture (Win10 2004+)
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+        if (excludeFromCapture) {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+
         // Required for WS_EX_LAYERED windows so DWM composites the DirectComposition visual at full alpha
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -292,6 +320,18 @@ std::vector<MonitorWindowDesc> D3DRenderer::CreateOverlayWindows(HINSTANCE hInst
     }
 
     return result;
+}
+
+void D3DRenderer::ApplyCaptureExclusion(const std::vector<MonitorWindowDesc>& windows, bool excludeFromCapture) {
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+    const DWORD affinity = excludeFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
+    for (const auto& w : windows) {
+        if (w.hwnd && IsWindow(w.hwnd)) {
+            SetWindowDisplayAffinity(w.hwnd, affinity);
+        }
+    }
 }
 
 void D3DRenderer::RefreshOverlayTopmost(const std::vector<MonitorWindowDesc>& windows) {

@@ -14,7 +14,7 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 
 ![FluidCursor Multi-Shape & Custom Style Showcase](shapes_preview.png)
 
-> 11 种系统指针与两种抓手的 GPU 实渲预览。最后一行展示从张手到握拳的连续变化。
+> 11 种系统指针与两种抓手的 GPU 实渲预览：第 3 行展示输入法/文字竖线（I-Beam）快速移动时平滑收拢融入拖尾，第 4 行展示浏览器/应用抓手从张手到握拳的连续形变。
 
 ---
 
@@ -27,12 +27,12 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
   - **斜边质心液态变形 & 零微移晃动**：低速或轻微左右瞄准时箭头绝对锁定默认倾角、零尾迹不晃眼；高速甩动时箭头前端与底座同步向**斜边视觉质心**收拢融进拖尾，停下按顺/逆时针弧线自然旋正。
   - **两种拖尾物理引擎 + 最高 128 节点向心样条**：默认采用速度驱动平滑拖尾，也可在设置中一键切换 **物理运动模糊拖尾**（按帧间位移与帧间隔物理映射拖尾长度）；轨迹升级为 **向心 Catmull-Rom 样条（最高 128 节点）**，彻底消除大幅快甩时的段落感。
 - **原生图形设置面板、深度自定义、隐藏托盘与静止自动隐藏**：
-  - **双击托盘或按 `Ctrl + Alt + S` 打开设置面板**：纯原生 Win32 DPI 自适应图形窗口，内置实时预览滑块与系统调色盘，所见即所得，无需手改 JSON（同时仍支持 `config.json` 实时热加载）。
+  - **纯图形预览按钮设置面板**：双击托盘或按 `Ctrl + Alt + S` 打开设置面板，**颜色主题（6 种）、指针样式（4 种）、拖尾风格（5 种）全部改为纯矢量可视化预览按钮**，所见即所得点击即切，告别繁琐下拉菜单；内置实时滑块、自定义 HEX 调色盘、版本号显示与一键检查更新。
+  - **6 种颜色主题**：`mist`（极简雾白）、`skydive`（冰蓝清透）、`obsidian`（墨曜暗灰，高对比描边强化）、`pure`（极轻幽影）、`invert`（黑白双极高反差自适应，黑底白底均清晰可见）与 `custom`（自定义 HEX 配色）。
   - **4 种指针样式**：`skydive`（圆角无柄箭头）、`classic`（经典带柄锐角箭头）、`osu`（osu! 风格圆环准星）、`dot`（极简悬浮光点）。
-  - **5 种拖尾风格**：`comet`（液态彗星流光）、`neon`（霓虹辉光丝带）、`beads`（osu! 光点尾迹）、`minimal`（极细轻盈丝线）、`fluid`（流体虹彩涡流）。
-  - **自定义 HEX 配色**：在设置面板直接点击调色盘，或在 `config.json` 中自由配置 `customColor` / `customAccent` / `customTrailColor`。
-  - **隐藏系统托盘图标**：可一键隐藏右下角托盘图标，随时按 **`Ctrl + Alt + S`** 或再次双击 `FluidCursor.exe` 唤出设置面板。
-  - **平滑静止自动隐藏（替代 AutoHideMouse）**：可选开启 1 ~ 30 秒无操作平滑渐隐，一动鼠标微秒级渐显恢复，隐藏期间 0% CPU / 0% GPU。
+  - **5 种拖尾风格 + 3 项高速特效**：`comet`（液态彗星流光）、`neon`（霓虹辉光丝带）、`beads`（osu! 光点尾迹）、`minimal`（极细轻盈丝线）、`fluid`（流体虹彩涡流），支持独立开关 **速度分级配色 / 空间斩击 / 火花粒子**。
+  - **晃动鼠标放大定位 + 截图自动隐藏 + 快捷键可开关自定义**：支持 macOS 风格的快速晃动放大定位、一键在截屏/录屏中隐藏指针叠层（`WDA_EXCLUDEFROMCAPTURE`）、关闭或自定义全局快捷键、以及按前景进程名自动暂停的 `disabledProcesses` 黑名单。
+  - **隐藏系统托盘图标 & 平滑静止自动隐藏**：支持一键隐藏托盘图标与 1 ~ 30 秒无操作渐隐恢复，隐藏期间 0% CPU / 0% GPU。
 - **原生极致性能与高稳定性渲染管线**：
   - 纯 **C++20 静态编译单文件（~504 KB）**，无 Electron、无 .NET GC 停顿、零第三方运行库依赖。
   - **零黑屏防污染渲染管线**：`FLIP_DISCARD` + 全屏硬件快速清屏（Fast Clear）+ 紧贴轨迹的**方向包围盒（OBB，斜向滑动减少 60%+ 无效像素着色）** + `SetMaximumFrameLatency(1)` 1 帧背压，彻底避免部分显卡驱动下的局部脏矩形黑屏/橡皮擦残留，同时保持低配核显高刷不卡顿。
@@ -65,7 +65,7 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `preset` | `"mist"` | 预设主题：`mist` / `skydive` / `obsidian` / `pure` / `custom`（启用下方自定义 HEX 配色） |
+| `preset` | `"mist"` | 预设主题：`mist` / `skydive` / `obsidian` / `pure` / `invert`（黑白高反差）/ `custom`（启用下方自定义 HEX 配色） |
 | `cursorStyle` | `"skydive"` | 指针样式：`skydive`（圆角无柄）/ `classic`（经典带柄）/ `osu`（圆环准星）/ `dot`（悬浮光点） |
 | `trailStyle` | `"comet"` | 拖尾风格：`comet`（彗星流光）/ `neon`（霓虹丝带）/ `beads`（osu! 光点）/ `minimal`（极细丝线）/ `fluid`（流体虹彩涡流） |
 | `arrowSize` | `22.0` | 静止指针逻辑尺寸（DIP，自动按各屏幕 DPI 缩放） |
@@ -79,16 +79,20 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 | `slashEffect` | `true` | 空间斩击。高速时高光沿轨迹向后延伸，随速度加宽，两侧柔和淡出。可在设置的「外观与高速特效」中单独开关。 |
 | `morphInMs` | `60.0` | 加速融入拖尾的过渡时间（毫秒） |
 | `morphOutMs` | `120.0` | 停下恢复指针的过渡时间（毫秒） |
-| `hideSystemArrow` | `true` | 是否接管并隐藏系统原生指针实现融合变形 |
 | `pauseInFullscreen` | `true` | 全屏游戏和独立播放器自动暂停。Chrome、Edge、Firefox 等常见浏览器的网页全屏继续显示流动指针，播放器主动隐藏指针时仍跟随隐藏。未识别的浏览器可关闭此项。 |
 | `clickPulse` | `true` | 点击时微缩按压与柔和光环反馈 |
-| `directionalRecovery` | `true` | 根据轨迹顺/逆时针弧线方向启用惯性回正与非对称展翼动效 |
-| `physicsMotionBlur` | `false` | 启用物理运动模糊模式（直接按上一帧到当前帧位移长度与帧间隔计算拖尾） |
-| `hideTrayIcon` | `false` | 隐藏系统托盘图标（可按 `Ctrl + Alt + S` 或再次运行 `FluidCursor.exe` 唤出设置） |
+| `physicsMotionBlur` | `false` | 启用物理运动模糊模式（按真实快门曝光窗口与瞬时速度生成不拖沓的物理运动模糊拖尾） |
+| `shakeToLocate` | `false` | 快速晃动鼠标时平滑放大指针便于在大屏/多屏下快速定位 |
+| `excludeFromCapture` | `false` | 开启后通过 `WDA_EXCLUDEFROMCAPTURE` 在截图与录屏软件中自动隐藏自定义指针图层 |
+| `enableHotkeys` | `true` | 是否注册全局快捷键（关闭可彻底避免与其他软件快捷键冲突） |
+| `toggleHotkey` | `"Ctrl+Alt+M"` | 暂停 / 恢复特效的全局快捷键（支持 `Ctrl`/`Alt`/`Shift`/`Win` + 字母/数字/`F1`~`F24`） |
+| `settingsHotkey` | `"Ctrl+Alt+S"` | 打开设置面板的全局快捷键 |
+| `hideTrayIcon` | `false` | 隐藏系统托盘图标（可按快捷键或再次运行 `FluidCursor.exe` 唤出设置） |
 | `glowStrength` | `0.18` | 柔光外晕强度（`0.0` ~ `1.0`） |
 | `sparkParticles` | `true` | 火花粒子。高速移动时，柔和的短光痕沿拖尾两侧散开，随拖尾时长衰减，最多同时显示 32 颗。可在设置的「外观与高速特效」中单独开关。 |
 | `autoHideDelaySec` | `0.0` | 静止自动隐藏延迟（秒，`0` 为关闭，如 `3.0` 表示无操作 3 秒平滑渐隐） |
 | `maxTrailNodes` | `48` | 轨迹样条节点上限（`12` ~ `128`，调高可消除快甩弧线段落感，低配核显可调低降负载） |
+| `disabledProcesses` | `[]` | 进程黑名单数组（如 `["League of Legends.exe"]`），前台为指定窗口（含无边框全屏游戏）时自动暂停 |
 | `customColor` | `"#DCE4F0"` | 自定义模式（`preset: "custom"`）指针主体 HEX 颜色 |
 | `customAccent` | `"#7EC8FF"` | 自定义模式描边与拖尾光晕 HEX 强调色 |
 | `customTrailColor` | `""` | 自定义模式拖尾核心 HEX 颜色（留空自动由主体色与强调色混合） |

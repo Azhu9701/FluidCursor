@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include <Windows.h>
+#include <array>
 #include <functional>
 #include <vector>
 
@@ -15,6 +16,8 @@ struct SettingsCallbacks {
     std::function<void()> onRestoreCursors;
     std::function<void(bool enabled)> onAutoStartChanged;
     std::function<void()> onToggleUIAccess;
+    std::function<void()> onCheckUpdates;
+    std::function<void()> onSettingsClosed;
 };
 
 class SettingsUI {
@@ -46,14 +49,19 @@ private:
     void PopulateFromState();
     void ReadControlsAndNotify(bool saveToDisk);
     void UpdateSliderValueLabels();
+    void InvalidatePreviewButtons();
     void PickColorForButton(int ctrlId);
     void DrawColorButton(const DRAWITEMSTRUCT* dis);
+    void DrawPreviewTile(const DRAWITEMSTRUCT* dis);
+    void AddTooltip(HWND ctrl, const wchar_t* text);
 
     int S(int dip) const;
 
     HINSTANCE hInstance_ = nullptr;
     HWND hwnd_ = nullptr;
+    HWND tooltipHwnd_ = nullptr;
     UINT dpi_ = 96;
+    ULONG_PTR gdiplusToken_ = 0;
     HFONT fontRegular_ = nullptr;
     HFONT fontBold_ = nullptr;
     HFONT fontTitle_ = nullptr;
@@ -69,14 +77,21 @@ private:
 
     // Control handles
     HWND chkEnabled_ = nullptr;
-    HWND cmbPreset_ = nullptr;
-    HWND cmbCursorStyle_ = nullptr;
-    HWND cmbTrailStyle_ = nullptr;
+
+    // Owner-drawn graphical preview buttons (no dropdowns, no text labels!)
+    static constexpr size_t kThemeCount = 6;
+    static constexpr size_t kCursorStyleCount = 4;
+    static constexpr size_t kTrailStyleCount = 5;
+    std::array<HWND, kThemeCount> btnThemeTiles_{};
+    std::array<HWND, kCursorStyleCount> btnCursorTiles_{};
+    std::array<HWND, kTrailStyleCount> btnTrailTiles_{};
+
     struct EffectControl {
         HWND check;
         bool AppConfig::* flag;
     };
     std::vector<EffectControl> effects_;
+
     HWND btnColorMain_ = nullptr;
     HWND btnColorAccent_ = nullptr;
     HWND btnColorTrail_ = nullptr;
@@ -96,10 +111,11 @@ private:
     SliderRow sldTrailNodes_{};
 
     HWND chkPhysicsBlur_ = nullptr;
-    HWND chkDirRecover_ = nullptr;
+    HWND chkShakeLocate_ = nullptr;
+    HWND chkExcludeCapture_ = nullptr;
     HWND chkClickPulse_ = nullptr;
-    HWND chkHideArrow_ = nullptr;
     HWND chkFullscreen_ = nullptr;
+    HWND chkEnableHotkeys_ = nullptr;
     HWND chkAutoStart_ = nullptr;
     HWND chkHideTray_ = nullptr;
     HWND btnUIAccess_ = nullptr;

@@ -87,6 +87,13 @@ void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale, Cursor
     recoverySpinPulse_ = 0.0f;
     wasMorphedHigh_ = false;
     idleFade_ = 1.0f;
+    shakeReversals_.clear();
+    shakeDirX_ = 0;
+    shakeDirY_ = 0;
+    shakeRunDipX_ = 0.0f;
+    shakeRunDipY_ = 0.0f;
+    shakeBoostUntilSec_ = -10.0;
+    shakeScale_ = 1.0f;
     prevShape_ = shape;
     currShape_ = shape;
     shapeBlendRaw_ = 1.0f;
@@ -153,19 +160,22 @@ void MotionEngine::BuildSmoothTrail(
     const AppConfig& cfg,
     float trailVisibility,
     float maxTrailLenPx,
+    float frameDispPx,
     std::vector<TrailNode>& outTrail) const {
 
+    (void)dt;
     outTrail.clear();
-    if (trailVisibility <= 0.004f || pathPoints_.size() < 2) {
+    if (trailVisibility <= 0.004f || pathPoints_.empty()) {
         return;
     }
 
     double durationSec = static_cast<double>(cfg.trailDurationMs) * 0.001;
     if (cfg.physicsMotionBlur) {
-        // Shutter-interval physical exposure: ties trail age directly to frame interval dt
-        // scaled by user's trailDurationMs slider (175ms = 1.0x reference shutter exposure).
+        // Keep enough path history to sample the full physical shutter exposure cleanly across
+        // 60Hz/144Hz/160Hz/240Hz without starving into < 2 points; maxTrailLenPx enforces exact length.
         double shutterMult = std::clamp(static_cast<double>(cfg.trailDurationMs) / 175.0, 0.35, 3.5);
-        durationSec = std::clamp(static_cast<double>(dt) * (3.2 * shutterMult), 0.018, 0.24);
+        double shutterExposureSec = std::clamp(0.048 * shutterMult, 0.024, 0.16);
+        durationSec = std::max(shutterExposureSec * 1.65, 0.065);
     }
 
     float widthMult = 1.0f;
@@ -180,7 +190,7 @@ void MotionEngine::BuildSmoothTrail(
         float u;
     };
     std::vector<ActivePt> pts;
-    pts.reserve(pathPoints_.size() + 1);
+    pts.reserve(pathPoints_.size() + 2);
     pts.push_back({ headX_, headY_, 1.0f });
 
     const float minPtDistSq = 1.25f * dpiScale * dpiScale;
@@ -192,6 +202,11 @@ void MotionEngine::BuildSmoothTrail(
         if (dx * dx + dy * dy < minPtDistSq) continue;
         float u = std::clamp(1.0f - static_cast<float>(age / durationSec), 0.0f, 1.0f);
         pts.push_back({ it->x, it->y, u });
+    }
+
+    // If a high-speed single-frame jump left only 1 point inside window, synthesize the physical shutter chord
+    if (cfg.physicsMotionBlur && pts.size() < 2 && frameDispPx >= 2.5f * dpiScale) {
+        pts.push_back({ prevFrameX_, prevFrameY_, 0.0f });
     }
 
     if (pts.size() < 2) {
@@ -309,7 +324,7 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
         auto random01 = [this]() { return std::generate_canonical<float, 24>(sparkRng_); };
         const float band = std::clamp(cfg.trailWidth * 1.05f, 4.5f, 14.0f) * snap.dpiScale;
         const float duration = cfg.physicsMotionBlur
-            ? std::clamp(dt * 3.2f * (cfg.trailDurationMs / 175.0f), 0.018f, 0.24f)
+            ? std::clamp(0.048f * std::clamp(cfg.trailDurationMs / 175.0f, 0.35f, 3.5f), 0.024f, 0.16f)
             : cfg.trailDurationMs * 0.001f;
         const float budget = heat * 208.0f * dt;
         emissionCarry_ += budget;
@@ -393,11 +408,69 @@ MotionSnapshot MotionEngine::Step(
     float dt = static_cast<float>(std::clamp(nowSec - lastStepSec_, 0.0005, starting ? 1.0 / 60.0 : 0.05));
     lastStepSec_ = nowSec;
 
-    // Physical per-frame displacement (for motion-blur trail mode)
-    float frameDispPx = std::hypot(headX_ - prevFrameX_, headY_ - prevFrameY_);
+    // Physical per-frame displacement (for motion-blur trail & shake-to-locate)
+    float frameDx = headX_ - prevFrameX_;
+    float frameDy = headY_ - prevFrameY_;
+    float frameDispPx = std::hypot(frameDx, frameDy);
     float frameDispDip = frameDispPx / std::max(dpiScale, 0.5f);
 
-    float dispTau = (frameDispDip > smoothFrameDispDip_) ? 0.009f : 0.024f;
+    // Shake-to-locate detector (macOS-style rapid back-and-forth enlargement)
+    if (cfg.shakeToLocate) {
+        const float dxDip = frameDx / std::max(dpiScale, 0.5f);
+        const float dyDip = frameDy / std::max(dpiScale, 0.5f);
+        constexpr float kStrokeMinDip = 18.0f;
+        constexpr double kShakeWindowSec = 0.55;
+
+        bool addedReversal = false;
+        auto updateAxis = [&](float deltaDip, int& dir, float& runDip) {
+            if (std::abs(deltaDip) < 1.0f) return;
+            int s = (deltaDip > 0.0f) ? 1 : -1;
+            if (dir == 0) {
+                dir = s;
+                runDip = std::abs(deltaDip);
+            } else if (s == dir) {
+                runDip += std::abs(deltaDip);
+            } else {
+                if (runDip >= kStrokeMinDip) {
+                    shakeReversals_.push_back({ nowSec, runDip });
+                    addedReversal = true;
+                }
+                dir = s;
+                runDip = std::abs(deltaDip);
+            }
+        };
+        updateAxis(dxDip, shakeDirX_, shakeRunDipX_);
+        updateAxis(dyDip, shakeDirY_, shakeRunDipY_);
+
+        while (!shakeReversals_.empty() && (nowSec - shakeReversals_.front().t) > kShakeWindowSec) {
+            shakeReversals_.pop_front();
+        }
+        if (addedReversal && shakeReversals_.size() >= 4) {
+            float totalDip = 0.0f;
+            for (const auto& ev : shakeReversals_) totalDip += ev.distDip;
+            if (totalDip >= 300.0f) {
+                shakeBoostUntilSec_ = nowSec + 0.90;
+            }
+        }
+
+        const bool shakeActive = (nowSec < shakeBoostUntilSec_);
+        const float targetShakeScale = shakeActive ? 2.45f : 1.0f;
+        const float shakeTau = shakeActive ? 0.065f : 0.135f;
+        shakeScale_ += (targetShakeScale - shakeScale_) * (1.0f - std::exp(-dt / shakeTau));
+        if (!shakeActive && std::abs(shakeScale_ - 1.0f) < 0.004f) {
+            shakeScale_ = 1.0f;
+        }
+    } else {
+        shakeReversals_.clear();
+        shakeDirX_ = 0;
+        shakeDirY_ = 0;
+        shakeRunDipX_ = 0.0f;
+        shakeRunDipY_ = 0.0f;
+        shakeBoostUntilSec_ = -10.0;
+        shakeScale_ = 1.0f;
+    }
+
+    float dispTau = (frameDispDip > smoothFrameDispDip_) ? 0.012f : 0.032f;
     smoothFrameDispDip_ += (frameDispDip - smoothFrameDispDip_) * (1.0f - std::exp(-dt / dispTau));
     if (smoothFrameDispDip_ < 0.25f) smoothFrameDispDip_ = 0.0f;
 
@@ -438,7 +511,7 @@ MotionSnapshot MotionEngine::Step(
         instSpeedDip *= decay;
     }
 
-    float speedTau = (instSpeedDip > smoothSpeedDip_) ? 0.018f : 0.038f;
+    float speedTau = (instSpeedDip > smoothSpeedDip_) ? 0.018f : 0.044f;
     float speedAlpha = 1.0f - std::exp(-dt / speedTau);
     smoothSpeedDip_ += (instSpeedDip - smoothSpeedDip_) * speedAlpha;
     if (smoothSpeedDip_ < 1.0f) smoothSpeedDip_ = 0.0f;
@@ -477,25 +550,34 @@ MotionSnapshot MotionEngine::Step(
     float maxPhysTrailLenPx = -1.0f; // < 0 means unbounded (classic duration mode)
 
     if (cfg.physicsMotionBlur) {
-        // Normalize frame displacement to a 60Hz reference shutter so 60Hz/144Hz/240Hz all feel physical & proportional
-        float ref60Disp = smoothFrameDispDip_ * (0.01667f / std::max(dt, 0.0025f));
-        float startDisp = std::clamp(cfg.morphStartSpeed * 0.01667f, 2.5f, 18.0f);
-        float fullDisp = std::max(startDisp + 14.0f, cfg.morphFullSpeed * 0.01667f);
-        targetMorph = SmoothStep(startDisp, fullDisp, ref60Disp);
-
+        // True optical camera shutter exposure: streak length = speed * shutterExposureSec,
+        // invariant across 60Hz/144Hz/160Hz/240Hz without collapsing on sub-refresh polling ticks!
         float shutterMult = std::clamp(cfg.trailDurationMs / 175.0f, 0.35f, 3.5f);
-        // Physical streak length proportional to exact displacement traveled per frame interval!
-        maxPhysTrailLenPx = std::max(frameDispPx, smoothFrameDispDip_ * dpiScale) * (2.6f * shutterMult);
+        float shutterExposureSec = std::clamp(0.048f * shutterMult, 0.024f, 0.16f);
+
+        float startSpd = std::max(80.0f, cfg.morphStartSpeed * 0.72f);
+        float fullSpd  = std::max(startSpd + 320.0f, cfg.morphFullSpeed * 0.85f);
+        targetMorph = SmoothStep(startSpd, fullSpd, smoothSpeedDip_);
+
+        float physLenDip = std::max(
+            smoothSpeedDip_ * shutterExposureSec,
+            std::max(frameDispDip, smoothFrameDispDip_) * (2.6f * shutterMult));
+        maxPhysTrailLenPx = physLenDip * dpiScale;
     } else {
         targetMorph = SmoothStep(cfg.morphStartSpeed, cfg.morphFullSpeed, smoothSpeedDip_);
+    }
+
+    // While shake-to-locate enlargement is active, keep the cursor visible & crisp instead of melting away
+    if (shakeScale_ > 1.05f) {
+        targetMorph *= (1.0f - SmoothStep(1.05f, 1.55f, shakeScale_));
     }
 
     float morphTau = (targetMorph > morph_)
         ? (cfg.morphInMs * 0.001f)
         : (cfg.morphOutMs * 0.001f);
     if (cfg.physicsMotionBlur) {
-        // Snappier shutter response in physics motion-blur mode
-        morphTau = (targetMorph > morph_) ? std::min(morphTau, 0.025f) : std::min(morphTau, 0.065f);
+        // Snappier physical shutter response in motion-blur mode (stops cleanly with no long tail)
+        morphTau = (targetMorph > morph_) ? std::min(morphTau, 0.022f) : std::min(morphTau, 0.055f);
     }
     float morphAlpha = 1.0f - std::exp(-dt / std::max(morphTau, 0.005f));
     morph_ += (targetMorph - morph_) * morphAlpha;
@@ -592,7 +674,7 @@ MotionSnapshot MotionEngine::Step(
             angleDelta -= kTwoPi;
         }
     }
-    float angleTau = (morph_ > 0.14f) ? 0.018f : 0.048f;
+    float angleTau = (morph_ > 0.14f) ? 0.019f : 0.056f;
     float angleAlpha = 1.0f - std::exp(-dt / angleTau);
     renderAngle_ += angleDelta * angleAlpha;
     renderAngle_ = WrapAngleDelta(renderAngle_, 0.0f);
@@ -641,13 +723,13 @@ MotionSnapshot MotionEngine::Step(
     }
 
     // 9. Build smooth ribbon trail
-    BuildSmoothTrail(nowSec, dt, dpiScale, cfg, trailVis_, maxPhysTrailLenPx, snap.trail);
+    BuildSmoothTrail(nowSec, dt, dpiScale, cfg, trailVis_, maxPhysTrailLenPx, frameDispPx, snap.trail);
     UpdateSparks(nowSec, dt, cfg, snap);
     prevFrameX_ = headX_;
     prevFrameY_ = headY_;
 
     // 10. Compute tight AABB + trail-only AABB + Oriented Bounding Box (OBB)
-    const float cursorPad = (cfg.arrowSize * 1.75f + cfg.trailWidth + 20.0f) * dpiScale;
+    const float cursorPad = (cfg.arrowSize * 1.75f * std::max(1.0f, shakeScale_) + cfg.trailWidth + 20.0f) * dpiScale;
     float minX = headX_ - cursorPad;
     float minY = headY_ - cursorPad;
     float maxX = headX_ + cursorPad;
@@ -749,7 +831,7 @@ MotionSnapshot MotionEngine::Step(
     auto scaleFor = [normalScale](CursorShape s) {
         return (s == CursorShape::Grab || s == CursorShape::Grabbing) ? 1.0f : normalScale;
     };
-    snap.clickScale = std::lerp(scaleFor(prevShape_), scaleFor(currShape_), shapeEased);
+    snap.clickScale = std::lerp(scaleFor(prevShape_), scaleFor(currShape_), shapeEased) * shakeScale_;
     snap.clickPulse = clickPulse;
     snap.clickX = clickPulseX_;
     snap.clickY = clickPulseY_;
@@ -776,6 +858,7 @@ MotionSnapshot MotionEngine::Step(
     bool shapeSettled = (shapeBlendRaw_ >= 1.0f);
     bool trailEmpty = snap.trail.empty();
     bool clickDone = (clickPulse == 0.0f && clickScale_ == 1.0f && !buttonDown_);
+    bool shakeSettled = (std::abs(shakeScale_ - 1.0f) < 0.004f && nowSec >= shakeBoostUntilSec_);
     snap.isIdle = !animatedShape &&
                   (idleSec > 0.08) &&
                   (morph_ == 0.0f) &&
@@ -785,6 +868,7 @@ MotionSnapshot MotionEngine::Step(
                   shapeSettled &&
                   spinSettled &&
                   fadeSettled &&
+                  shakeSettled &&
                   (!showCursorShape || angleSettled) &&
                   clickDone;
 

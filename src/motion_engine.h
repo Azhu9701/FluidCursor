@@ -122,6 +122,7 @@ private:
         const AppConfig& cfg,
         float trailVisibility,
         float maxTrailLenPx,
+        float frameDispPx,
         std::vector<TrailNode>& outTrail) const;
 
     std::deque<RawSample> speedWindow_;
@@ -167,6 +168,19 @@ private:
 
     // Smooth auto-hide fade state [0..1]
     float idleFade_ = 1.0f;
+
+    // macOS-style shake-to-locate detector state
+    struct ShakeReversal {
+        double t;
+        float distDip;
+    };
+    std::deque<ShakeReversal> shakeReversals_;
+    int shakeDirX_ = 0;
+    int shakeDirY_ = 0;
+    float shakeRunDipX_ = 0.0f;
+    float shakeRunDipY_ = 0.0f;
+    double shakeBoostUntilSec_ = -10.0;
+    float shakeScale_ = 1.0f;
 
     // Cross-shape smooth morph state
     CursorShape prevShape_ = CursorShape::Arrow;

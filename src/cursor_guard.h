@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <array>
+#include <string>
 #include <vector>
 
 namespace fc {
@@ -61,7 +62,8 @@ public:
         bool pauseInFullscreen,
         bool desktopAccessible,
         POINT cursorPt,
-        const std::vector<HWND>& overlayWindows);
+        const std::vector<HWND>& overlayWindows,
+        const std::vector<std::string>& disabledProcesses = {});
 
     bool AreSystemCursorsHidden() const { return cursorsHidden_; }
 
@@ -73,6 +75,7 @@ private:
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
     bool TryGrab(HCURSOR cursor, ULONGLONG now, CursorShape& shape);
     bool IsFullscreenAppActive(HWND fg) const;
+    bool IsDisabledProcessForeground(HWND fg, const std::vector<std::string>& disabledProcesses) const;
     bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost);
 

@@ -713,6 +713,11 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float headInset = (showCursor > 0.5)
         ? (1.0 - smoothstep(0.24, 0.86, morph)) * (cursorSize * 0.40) * arrowFactor
         : 0.0;
+    if (trailCount >= 2 && headInset > 0.01)
+    {
+        float totalChord = length(trailNodes[0].xy - trailNodes[min(trailCount - 1, 127)].xy);
+        headInset = min(headInset, totalChord * 0.38);
+    }
     float headRadScale = (showCursor > 0.5)
         ? lerp(0.58, 1.0, smoothstep(0.10, 0.65, morph))
         : 1.0;
@@ -937,11 +942,18 @@ float4 PSMain(VSOut inp) : SV_TARGET
     }
 
     // Layer D: Refined contrast rim around resting cursor shape
+    // Boost rim width on slender shapes (IBeam / Cross) and high-contrast themes (Obsidian / Invert)
+    // so dark stems stay razor-sharp against dark editor backgrounds.
     if (nearHead && rimPresence > 0.005)
     {
-        float rimWidth = 1.05 * dpi;
+        float prevSlender = (prevShape == 2 || prevShape == 7) ? 1.0 : 0.0;
+        float currSlender = (currShape == 2 || currShape == 7) ? 1.0 : 0.0;
+        float slenderFactor = lerp(prevSlender, currSlender, shapeBlend);
+        float highContrastBoost = smoothstep(0.92, 0.98, arrowRimColor.a);
+        float rimWidth = (lerp(1.05, 1.52, slenderFactor) + 0.22 * highContrastBoost) * dpi;
+        float outerExtend = (0.35 * slenderFactor + 0.20 * highContrastBoost) * dpi;
         float rimMask = smoothstep(-rimWidth - aaCursor, -rimWidth * 0.32, dCursor) *
-                        (1.0 - smoothstep(-aaCursor * 0.30, aaCursor * 0.72, dCursor));
+                        (1.0 - smoothstep(-aaCursor * 0.30, aaCursor * 0.72 + outerExtend, dCursor));
         float rimA = rimMask * arrowRimColor.a * rimPresence;
         if (rimA > 0.0005)
         {

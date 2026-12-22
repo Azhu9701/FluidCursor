@@ -51,7 +51,10 @@ $libs = @(
     "windowscodecs.lib",
     "shcore.lib",
     "comctl32.lib",
-    "comdlg32.lib"
+    "comdlg32.lib",
+    "magnification.lib",
+    "winhttp.lib",
+    "gdiplus.lib"
 ) -join " "
 
 $clCmd = "cl.exe /nologo /std:c++20 /EHsc /W4 /WX- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN $optFlags /Fo`"build\\`" /Fe`"build\FluidCursor.exe`" $($sources -join ' ') /link $linkFlags $libs"

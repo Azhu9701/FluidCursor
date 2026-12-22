@@ -138,7 +138,8 @@ bool TrayUI::Initialize(HWND hostHwnd, bool visible) {
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAY_ICON;
     nid_.hIcon = icon_;
-    wcsncpy_s(nid_.szTip, L"FluidCursor - 双击打开设置 / 右键快捷菜单 (Ctrl+Alt+S)", _TRUNCATE);
+    std::wstring initTip = std::wstring(L"FluidCursor v") + kAppVersionW + L" - 双击打开设置 / 右键快捷菜单";
+    wcsncpy_s(nid_.szTip, initTip.c_str(), _TRUNCATE);
 
     if (visible) {
         added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
@@ -177,8 +178,8 @@ void TrayUI::Shutdown() {
 
 void TrayUI::UpdateTooltip(bool enabled, ThemePreset preset) {
     if (!added_) return;
-    std::wstring tip = L"FluidCursor - ";
-    tip += enabled ? PresetDisplayName(preset) : L"已暂停 (Ctrl+Alt+M 恢复)";
+    std::wstring tip = std::wstring(L"FluidCursor v") + kAppVersionW + L" - ";
+    tip += enabled ? PresetDisplayName(preset) : L"已暂停";
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     nid_.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
@@ -209,6 +210,8 @@ void TrayUI::ShowContextMenu(
                 CMD_PRESET_OBSIDIAN, L"墨曜暗灰（高对比）");
     AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Pure ? MF_CHECKED : 0),
                 CMD_PRESET_PURE, L"极轻幽影（深色专注）");
+    AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Invert ? MF_CHECKED : 0),
+                CMD_PRESET_INVERT, L"黑白反差（全背景自适应）");
     AppendMenuW(themeMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(themeMenu, MF_STRING | (cfg.preset == ThemePreset::Custom ? MF_CHECKED : 0),
                 CMD_PRESET_CUSTOM, L"自定义 HEX 配色 (config.json)");
@@ -249,28 +252,41 @@ void TrayUI::ShowContextMenu(
     AppendMenuW(hideMenu, MF_STRING | (ah10 ? MF_CHECKED : 0),  CMD_AUTOHIDE_10S, L"静止 10 秒后渐隐");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hideMenu), L"静止自动隐藏指针");
 
+    HMENU fxMenu = CreatePopupMenu();
+    AppendMenuW(fxMenu, MF_STRING | (cfg.speedColors ? MF_CHECKED : 0),
+                CMD_TOGGLE_SPEED_COLORS, L"速度分级配色");
+    AppendMenuW(fxMenu, MF_STRING | (cfg.slashEffect ? MF_CHECKED : 0),
+                CMD_TOGGLE_SLASH_EFFECT, L"高速空间斩击");
+    AppendMenuW(fxMenu, MF_STRING | (cfg.sparkParticles ? MF_CHECKED : 0),
+                CMD_TOGGLE_SPARKS, L"高速火花粒子");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fxMenu), L"高速视觉特效");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(menu, MF_STRING | (cfg.hideSystemArrow ? MF_CHECKED : 0),
-                CMD_TOGGLE_HIDE_ARROW, L"移动时隐藏原生指针（融合变形）");
     AppendMenuW(menu, MF_STRING | (cfg.physicsMotionBlur ? MF_CHECKED : 0),
                 CMD_TOGGLE_PHYSICS_BLUR, L"物理运动模糊拖尾（按帧位移）");
-    AppendMenuW(menu, MF_STRING | (cfg.directionalRecovery ? MF_CHECKED : 0),
-                CMD_TOGGLE_DIR_RECOVER, L"顺逆时针惯性回正动画");
+    AppendMenuW(menu, MF_STRING | (cfg.shakeToLocate ? MF_CHECKED : 0),
+                CMD_TOGGLE_SHAKE_LOCATE, L"晃动鼠标放大定位");
+    AppendMenuW(menu, MF_STRING | (cfg.excludeFromCapture ? MF_CHECKED : 0),
+                CMD_TOGGLE_EXCLUDE_CAPTURE, L"截图时自动隐藏指针");
     AppendMenuW(menu, MF_STRING | (cfg.clickPulse ? MF_CHECKED : 0),
                 CMD_TOGGLE_CLICK_PULSE, L"点击微光波纹反馈");
     AppendMenuW(menu, MF_STRING | (cfg.pauseInFullscreen ? MF_CHECKED : 0),
                 CMD_TOGGLE_FULLSCREEN, L"全屏自动暂停（浏览器除外）");
+    AppendMenuW(menu, MF_STRING | (cfg.enableHotkeys ? MF_CHECKED : 0),
+                CMD_TOGGLE_HOTKEYS, L"启用全局快捷键");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (uiAccessActive ? MF_CHECKED : 0),
                 CMD_INSTALL_UIACCESS,
                 uiAccessActive ? L"已启用系统界面覆盖（点击卸载）..." : L"启用系统界面覆盖（开始菜单/控制栏/输入法）...");
     AppendMenuW(menu, MF_STRING | (cfg.hideTrayIcon ? MF_CHECKED : 0),
-                CMD_TOGGLE_HIDE_TRAY, L"隐藏托盘图标（Ctrl+Alt+S 打开设置）");
+                CMD_TOGGLE_HIDE_TRAY, L"隐藏托盘图标（再次运行 exe 可打开设置）");
     AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, L"编辑参数配置 (config.json)...");
     AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0),
                 CMD_TOGGLE_AUTOSTART, L"开机自动启动");
+    std::wstring updLabel = std::wstring(L"检查更新 (v") + kAppVersionW + L")...";
+    AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATES, updLabel.c_str());
     AppendMenuW(menu, MF_STRING, CMD_RESTORE_CURSOR, L"立即重置系统光标");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出并恢复原生指针");

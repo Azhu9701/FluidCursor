@@ -1,17 +1,22 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <cstdint>
 #include <Windows.h>
 
 namespace fc {
+
+inline constexpr const wchar_t* kAppVersionW = L"1.5.0";
+inline constexpr const char* kAppVersionA = "1.5.0";
 
 enum class ThemePreset : int {
     Mist     = 0,  // Minimalist frosted translucent silver-white (matches reference video)
     Skydive  = 1,  // OpenAI Skydive inspired crisp ice-blue & white glow
     Obsidian = 2,  // High-contrast dark ink with soft white rim (great for light apps)
     Pure     = 3,  // Ultra-subtle ghost mist for dark mode focus
-    Custom   = 4   // Custom user HEX colors from customColor / customAccent / customTrailColor
+    Custom   = 4,  // Custom user HEX colors from customColor / customAccent / customTrailColor
+    Invert   = 5   // High-contrast dual-polarity translucent theme readable on both black & white
 };
 
 enum class CursorStyle : int {
@@ -70,13 +75,19 @@ struct AppConfig {
     bool hideSystemArrow = true;
     bool pauseInFullscreen = true;
     bool clickPulse = true;
-    bool directionalRecovery = true;  // CW/CCW curvature-aware bloom & angular settle
-    bool physicsMotionBlur = false;   // Frame-displacement motion blur trail mode
-    bool hideTrayIcon = false;        // Hide taskbar tray icon (reopen settings via Ctrl+Alt+S or re-launching exe)
+    bool directionalRecovery = true;  // CW/CCW curvature-aware bloom & angular settle (always enabled by default)
+    bool physicsMotionBlur = false;   // Frame-displacement physical shutter motion blur trail mode
+    bool shakeToLocate = false;       // macOS-style shake cursor rapidly to enlarge & locate
+    bool excludeFromCapture = false;  // Hide overlay cursor from screenshots / screen capture (WDA_EXCLUDEFROMCAPTURE)
+    bool enableHotkeys = true;        // Register global hotkeys (disable to avoid colliding with other apps)
+    std::string toggleHotkey = "Ctrl+Alt+M";
+    std::string settingsHotkey = "Ctrl+Alt+S";
+    bool hideTrayIcon = false;        // Hide taskbar tray icon (reopen settings via hotkey or re-launching exe)
     float glowStrength = 0.18f;
     bool sparkParticles = true;  // Emit short-lived sparks behind fast pointer movement
     float autoHideDelaySec = 0.0f;    // 0 = disabled; >0 = smoothly fade out cursor after N idle seconds
     int maxTrailNodes = 48;           // 12..128 spline nodes (higher = zero segmentation on fast wide arcs)
+    std::vector<std::string> disabledProcesses; // Foreground process names where FluidCursor pauses automatically
 
     // Custom hex colors (active when preset == "custom")
     std::string customColorHex = "#DCE4F0";
@@ -109,6 +120,7 @@ public:
     static void ClampConfig(AppConfig& cfg);
     static COLORREF ParseHexToColorRef(const std::string& hex, COLORREF fallback);
     static std::string ColorRefToHex(COLORREF color);
+    static bool ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT& outVk);
 
 private:
     void TouchWriteTime();

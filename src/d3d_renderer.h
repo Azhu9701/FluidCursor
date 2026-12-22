@@ -46,7 +46,8 @@ public:
 
     // --- Main-thread HWND lifecycle helpers (keeps overlay windows 100% responsive!) ---
     static bool RegisterOverlayClass(HINSTANCE hInstance);
-    static std::vector<MonitorWindowDesc> CreateOverlayWindows(HINSTANCE hInstance);
+    static std::vector<MonitorWindowDesc> CreateOverlayWindows(HINSTANCE hInstance, bool excludeFromCapture = false);
+    static void ApplyCaptureExclusion(const std::vector<MonitorWindowDesc>& windows, bool excludeFromCapture);
     static void RefreshOverlayTopmost(const std::vector<MonitorWindowDesc>& windows);
     static void DestroyOverlayWindows(std::vector<MonitorWindowDesc>& windows);
 
