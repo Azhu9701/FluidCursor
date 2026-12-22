@@ -463,7 +463,7 @@ MotionSnapshot MotionEngine::Step(
         }
     }
 
-    // 5. Cross-shape smooth SDF morph state machine (all 11 unified shapes!)
+    // 5. Cross-shape smooth SDF morph state machine
     if (targetShape != currShape_) {
         if (morph_ >= 0.78f) {
             prevShape_ = targetShape;
@@ -487,8 +487,8 @@ MotionSnapshot MotionEngine::Step(
         }
     }
 
-    float invT = 1.0f - shapeBlendRaw_;
-    float shapeEased = 1.0f - invT * invT * invT;
+    // Symmetric easing keeps fingers in place when released mid-grip.
+    float shapeEased = SmoothStep(0.0f, 1.0f, shapeBlendRaw_);
     float shapeBreathScale = 1.0f + 0.055f * std::sin(shapeEased * kPi) * (1.0f - morph_);
 
     // 6. Rock-solid aiming orientation + CW/CCW winding-aware bloom recovery

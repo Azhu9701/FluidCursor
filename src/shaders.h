@@ -121,6 +121,45 @@ float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2)
 }
 )HLSL";
 
+inline constexpr const char* kGrabHLSL = R"HLSL(
+// 11/12: keep the hotspot in the palm. Curl each finger toward its
+// knuckle instead of cross-fading two silhouettes with different lengths.
+float sdGrabShape(float2 rel, float L, float grip)
+{
+    float2 p = rel / max(L, 1.0);
+    float palm = sdRoundedBox(p - float2(0.025, 0.110 - 0.068 * grip),
+                              float2(0.330, 0.260), 0.205);
+    float index = sdSegment(p, float2(-0.222, 0.012),
+                            lerp(float2(-0.337, -0.448), float2(-0.234, -0.224), grip)) - 0.084;
+    float middle = sdSegment(p, float2(-0.057, -0.030),
+                             lerp(float2(-0.105, -0.556), float2(-0.063, -0.267), grip)) - 0.086;
+    float ring = sdSegment(p, float2(0.106, -0.025),
+                           lerp(float2(0.132, -0.485), float2(0.106, -0.236), grip)) - 0.081;
+    float little = sdSegment(p, float2(0.252, 0.051),
+                             lerp(float2(0.360, -0.321), float2(0.260, -0.187), grip)) - 0.074;
+    float fingers = min(min(index, middle), min(ring, little));
+    float hand = smin(palm, fingers, 0.058);
+    float2 thumbTip = lerp(float2(-0.523, -0.123), float2(-0.327, -0.008), grip);
+    float thumb = sdSegment(p, float2(-0.175, 0.219 - 0.040 * grip), thumbTip) - 0.095;
+    hand = smin(hand, thumb, 0.078);
+
+    // The folded thumb crosses the palm as the fingertips tuck in.
+    float curl = smoothstep(0.32, 1.0, grip);
+    float2 tip = lerp(thumbTip, float2(-0.137, -0.039), curl);
+    float2 fold = p - tip;
+    fold.y += 0.13 * fold.x;
+    fold.x = max(fold.x, 0.0);
+    float crease = abs(length(fold) - 0.085);
+    if (fold.y > 0.0 && p.x < -0.215)
+        crease = length(float2(p.x + 0.215, fold.y - 0.085));
+    hand = max(hand, 0.014 - crease - 0.14 * (1.0 - curl) * (1.0 - curl));
+    float spaces = min(abs(p.x - 0.023), abs(p.x - 0.183));
+    float grooves = length(float2(spaces, max(0.0, p.y + 0.131)));
+    hand = max(hand, 0.006 - grooves - 0.125 * (1.0 - curl));
+    return hand * L;
+}
+)HLSL";
+
 inline constexpr const char* kFluidCursorHLSL_Part2 = R"HLSL(
 // -------------------------------------------------------------------------
 // Individual analytical 2D SDF shapes (all in screen-relative coords rel = pix - head)
@@ -409,7 +448,7 @@ float LerpSymmetricAxis(float a, float b, float t)
     return a + d * t;
 }
 
-float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrowAngle, float morph, float curveSpin, int cursorStyle, float timeSec)
+float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrowAngle, float morph, float curveSpin, int cursorStyle, float timeSec, float grip)
 {
     [branch]
     if (shapeId == 0)
@@ -434,6 +473,8 @@ float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrow
     case 6:  dRest = sdResizeAxisShape(rel, L, ResizeAxisAngle(shapeId)); break;
     case 7:  dRest = sdCrossShape(rel, L); break;
     case 8:  dRest = sdMoveAllShape(rel, L); break;
+    case 11:
+    case 12: dRest = sdGrabShape(rel, L, grip); break;
     default: dRest = sdWaitShape(rel, L, timeSec); break;
     }
 
@@ -472,6 +513,12 @@ float EvalUnifiedCursorSDF(
         return lerp(dRot, length(rel) - targetHeadR, smoothstep(0.04, 0.86, morph));
     }
 
+    float grip = (prevShape == 12 || currShape == 12) ? 1.0 : 0.0;
+    if ((prevShape == 11 && currShape == 12) || (prevShape == 12 && currShape == 11))
+    {
+        grip = lerp(prevShape - 11.0, currShape - 11.0, shapeBlend);
+        prevShape = currShape; // Single parametric hand for both directions.
+    }
     bool doBlend = (prevShape != currShape) && (shapeBlend > 0.001) && (shapeBlend < 0.999);
     int singleId = (shapeBlend <= 0.001) ? prevShape : currShape;
 
@@ -493,7 +540,7 @@ float EvalUnifiedCursorSDF(
         {
             pEval = (k == 0) ? (rel - centerShift * shapeBlend) : (rel + centerShift * (1.0 - shapeBlend));
         }
-        dRes[k] = EvalSingleShape(sid, pEval, L, rHead, arrowAngle, morph, curveSpin, cursorStyle, timeSec);
+        dRes[k] = EvalSingleShape(sid, pEval, L, rHead, arrowAngle, morph, curveSpin, cursorStyle, timeSec, grip);
     }
 
     if (!doBlend) return dRes[0];
@@ -822,6 +869,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
 
 inline std::string GetFluidCursorHLSL() {
     std::string src(kFluidCursorHLSL_Part1);
+    src += kGrabHLSL;
     src += kFluidCursorHLSL_Part2;
     src += kFluidCursorHLSL_Part3;
     return src;

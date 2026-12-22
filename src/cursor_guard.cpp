@@ -1,10 +1,14 @@
 #include "cursor_guard.h"
 
 #include <dwmapi.h>
+#include <magnification.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cwctype>
+
+#pragma comment(lib, "Magnification.lib")
 
 namespace fc {
 
@@ -17,7 +21,7 @@ struct SlotSpec {
     CursorShape shape;
 };
 
-static const SlotSpec kSlots[static_cast<size_t>(CursorShape::Count)] = {
+static const SlotSpec kSlots[] = {
     { 32512, IDC_ARROW,       CursorShape::Arrow       }, // OCR_NORMAL
     { 32649, IDC_HAND,        CursorShape::Hand        }, // OCR_HAND
     { 32513, IDC_IBEAM,       CursorShape::IBeam       }, // OCR_IBEAM
@@ -30,6 +34,90 @@ static const SlotSpec kSlots[static_cast<size_t>(CursorShape::Count)] = {
     { 32650, IDC_APPSTARTING, CursorShape::AppStarting }, // OCR_APPSTARTING
     { 32514, IDC_WAIT,        CursorShape::Wait        }  // OCR_WAIT
 };
+static_assert(std::size(kSlots) == static_cast<size_t>(CursorShape::Grab));
+
+// The render thread normally owns this override. The emergency entry point
+// can also run on the UI thread. Never show a cursor we did not suppress.
+std::atomic<bool> grabHidden{false};
+
+void RestoreBrowserCursor() {
+    if (grabHidden.exchange(false) && !MagShowSystemCursor(TRUE)) {
+        grabHidden.store(true); // Retry after a secure desktop switch.
+    }
+}
+
+bool IsChromiumBrowser(HWND root) {
+    wchar_t cls[64]{};
+    if (!GetClassNameW(root, cls, 64) || wcsncmp(cls, L"Chrome_WidgetWin_", 17) != 0) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[1024]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, path, &size);
+    CloseHandle(process);
+    if (!ok) return false;
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    const wchar_t* name = slash ? slash + 1 : path;
+    for (auto exe : {L"chrome.exe", L"msedge.exe", L"brave.exe", L"chromium.exe",
+                     L"vivaldi.exe", L"opera.exe", L"arc.exe", L"360se.exe", L"360chrome.exe",
+                     L"360chromex.exe", L"qqbrowser.exe", L"sogouexplorer.exe", L"maxthon.exe"}) {
+        if (_wcsicmp(name, exe) == 0) return true;
+    }
+    return false;
+}
+
+// Resource IDs differ across browsers and copies need not have an ID at all.
+// Match both hotspot and normalized black/white/transparent pixels instead.
+CursorShape MatchGrabCursor(HCURSOR cursor) {
+    ICONINFO info{};
+    if (!GetIconInfo(cursor, &info)) return CursorShape::Count;
+    BITMAP mask{};
+    const bool valid = info.hbmMask && GetObjectW(info.hbmMask, sizeof(mask), &mask);
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    const int width = mask.bmWidth;
+    if (!valid || info.fIcon || width < 24 || width > 256 ||
+        mask.bmHeight != (info.hbmColor ? width : 2 * width)) return CursorShape::Count;
+    const DWORD hotspot = MulDiv(width, 13, 32);
+    if (info.xHotspot != hotspot || info.yHotspot != hotspot) return CursorShape::Count;
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 32;
+    bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return CursorShape::Count;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = bitmap ? SelectObject(dc, bitmap) : nullptr;
+    unsigned signature = 0;
+    if (old && bits) {
+        auto pixels = static_cast<DWORD*>(bits);
+        std::fill_n(pixels, 32 * 32, 0x808080u);
+        if (DrawIconEx(dc, 0, 0, cursor, 32, 32, 0, nullptr, DI_NORMAL) && GdiFlush()) {
+            signature = 2166136261u; // FNV-1a of the pixel classes
+            for (int i = 0; i < 32 * 32; ++i) {
+                const DWORD rgb = pixels[i] & 0xffffff;
+                const unsigned value = rgb == 0x808080 ? 0 : rgb == 0 ? 1 : rgb == 0xffffff ? 2 : 3;
+                signature = (signature ^ value) * 16777619u;
+            }
+        }
+    }
+    if (old) SelectObject(dc, old);
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+
+    // Chromium's full-size glyphs and the two downsampled 24/28 px variants.
+    switch (signature) {
+    case 0x8286e054: case 0xacf8e531: case 0xce24d823: return CursorShape::Grab;
+    case 0x09343a9b: case 0xa9689291: case 0xdf768a03: return CursorShape::Grabbing;
+    default: return CursorShape::Count;
+    }
+}
 
 bool IsWindowCloaked(HWND hwnd) {
     DWORD cloaked = 0;
@@ -214,6 +302,12 @@ void CursorGuard::Shutdown() {
     selfBandQueried_ = false;
     lastRestoreAttemptMs_ = 0;
     EmergencyRestoreSystemCursors();
+    if (magInitialized_) {
+        MagUninitialize();
+        magInitialized_ = false;
+        grabHidden.store(false);
+    }
+    grabCacheUntil_ = retryMagAfter_ = 0;
 
     for (size_t i = 0; i < kSlotCount; ++i) {
         if (transparentCursors_[i]) {
@@ -230,10 +324,12 @@ void CursorGuard::Shutdown() {
 }
 
 void CursorGuard::EmergencyRestoreSystemCursors() {
+    RestoreBrowserCursor();
     SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 }
 
 void CursorGuard::SetCursorsHidden(bool hide) {
+    if (!hide) RestoreBrowserCursor();
     if (!initialized_ || cursorsHidden_ == hide) return;
 
     if (hide) {
@@ -296,6 +392,38 @@ void CursorGuard::SetCursorsHidden(bool hide) {
             lastRestoreAttemptMs_ = 0;
         }
     }
+}
+
+bool CursorGuard::TryBrowserGrab(HCURSOR cursor, POINT point, ULONGLONG now, CursorShape& shape) {
+    if (!cursor || !initialized_ || now < retryMagAfter_) return false;
+    HWND root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    if (!root) return false;
+    // Cache misses as well as hits, but expire them in case Windows reuses handles.
+    if (root != grabWindow_ || cursor != grabCursor_ || now >= grabCacheUntil_) {
+        grabWindow_ = root;
+        grabCursor_ = cursor;
+        grabCacheUntil_ = now + 1000;
+        cachedGrab_ = IsChromiumBrowser(root) ? MatchGrabCursor(cursor) : CursorShape::Count;
+    }
+    if (cachedGrab_ == CursorShape::Count) return false;
+
+    // A browser-owned HCURSOR cannot be hidden via SetSystemCursor. This
+    // temporary override leaves GetCursorInfo intact for the next frame.
+    if (!grabHidden.load()) {
+        if (!magInitialized_) magInitialized_ = MagInitialize() != FALSE;
+        if (!magInitialized_ || !MagShowSystemCursor(FALSE)) {
+            retryMagAfter_ = now + 2000;
+            return false;
+        }
+        grabHidden.store(true);
+    }
+    shape = cachedGrab_;
+    // Some pages keep CSS grab set for the entire drag.
+    const int primary = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (shape == CursorShape::Grab && (GetAsyncKeyState(primary) & 0x8000)) {
+        shape = CursorShape::Grabbing;
+    }
+    return true;
 }
 
 bool CursorGuard::DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const {
@@ -591,7 +719,10 @@ CursorGuardState CursorGuard::Update(
     SetCursorsHidden(true);
 
     CursorShape detected = CursorShape::Arrow;
-    if (DetectShapeFromHandle(ci.hCursor, detected)) {
+    const bool standard = DetectShapeFromHandle(ci.hCursor, detected);
+    const bool grab = !standard && TryBrowserGrab(ci.hCursor, cursorPt, nowMs, detected);
+    if (!grab) RestoreBrowserCursor();
+    if (standard || grab) {
         result.mode = CursorControlMode::CustomCursorAndTrail;
         result.shape = detected;
         return result;
