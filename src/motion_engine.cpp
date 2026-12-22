@@ -68,6 +68,7 @@ void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale, Cursor
     pathPoints_.clear();
     sparks_.clear();
     emissionCarry_ = 0.0f;
+    nextEmission_ = 1.0f;
     headX_ = x;
     headY_ = y;
     prevFrameX_ = x;
@@ -294,6 +295,7 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
     if (!cfg.sparkParticles) {
         sparks_.clear();
         emissionCarry_ = 0.0f;
+        nextEmission_ = 1.0f;
         return;
     }
     std::erase_if(sparks_, [nowSec](const Spark& p) { return nowSec - p.birth >= p.lifetime; });
@@ -311,8 +313,11 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
             : cfg.trailDurationMs * 0.001f;
         const float budget = heat * 208.0f * dt;
         emissionCarry_ += budget;
-        while (emissionCarry_ >= 1.0f) {
-            emissionCarry_ -= 1.0f;
+        while (emissionCarry_ >= nextEmission_) {
+            emissionCarry_ -= nextEmission_;
+            // Vary the time between births, not the positions of live sparks.
+            // A mean cost of one preserves the rate across refresh frequencies.
+            nextEmission_ = 0.36f + 1.28f * random01();
             if (sparks_.size() >= kMaxSparks) continue;
             // Walk the rendered curve back to the birth point. A straight chord
             // between frames would put sparks inside corners on sharp turns.
@@ -343,8 +348,8 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
                 x - uy * lane * 0.22f, y + ux * lane * 0.22f,
                 -ux * back - uy * side, -uy * back + ux * side,
                 -ux * halfLen, -uy * halfLen, nowSec - dt * lag, lifetime,
-                (0.62f + 0.62f * random01()) * snap.dpiScale,
-                (0.66f + 0.34f * random01()) * std::sqrt(heat)
+                (0.76f + 0.64f * random01()) * snap.dpiScale,
+                (0.72f + 0.28f * random01()) * std::sqrt(heat)
             });
         }
     } else {
@@ -357,7 +362,8 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
         const float age = static_cast<float>(nowSec - p.birth);
         const float damp = std::exp(-drag * age);
         const float travel = (1.0f - damp) / drag;
-        const float fade = 1.0f - SmoothStep(0.0f, p.lifetime, age);
+        const float decay = SmoothStep(0.0f, p.lifetime, age);
+        const float fade = (1.0f - decay) * (1.0f + 0.5f * decay);
         const float stretch = 0.44f + 0.56f * damp;
         snap.sparks.push_back({
             p.x + p.vx * travel, p.y + p.vy * travel,

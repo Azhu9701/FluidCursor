@@ -136,6 +136,7 @@ private:
     std::minstd_rand sparkRng_{2026};
     std::vector<Spark> sparks_;
     float emissionCarry_ = 0.0f;
+    float nextEmission_ = 1.0f;
 
     bool initialized_ = false;
     double lastStepSec_ = 0.0;
