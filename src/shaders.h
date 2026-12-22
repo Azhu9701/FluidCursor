@@ -506,25 +506,25 @@ float EvalUnifiedCursorSDF(
 inline constexpr const char* kSlashHLSL = R"HLSL(
 float BladeCoverage(float distancePx, float alpha, float dpi)
 {
-    float width = (0.22 + 0.64 * alpha) * dpi;
-    return (1.0 - smoothstep(width * 0.25, width + 0.48, distancePx)) * sqrt(saturate(alpha));
+    float width = (0.38 + 0.96 * alpha) * dpi;
+    return (1.0 - smoothstep(0.0, width + 0.55, distancePx)) * sqrt(saturate(alpha));
 }
 
-// A narrow double taper with its brightest point exactly on the hotspot.
+// Round the leading edge inside the cursor. Only the trailing half stretches
+// along the tangent, merging back into the curved spline's highlight.
 float4 SlashLight(float2 rel, float blade, float radius, float dpi)
 {
     float2 axis = slashParams.xy;
     float along = dot(rel, axis);
-    float across = abs(dot(rel, float2(-axis.y, axis.x)));
-    float extent = clamp(radius * 3.5, 9.0 * dpi, 22.0 * dpi);
-    float u = abs(along) / (extent * ((along < 0.0) ? 0.72 : 1.0));
-    float taper = saturate(1.0 - u);
-    float width = clamp(radius * 0.48, 1.1 * dpi, 3.0 * dpi) * taper;
-    float tip = (1.0 - smoothstep(width * 0.35, width + 0.65, across)) * smoothstep(0.0, 0.15, taper);
-    float glow = saturate(1.0 - across / (width * 3.0 + dpi)) * taper;
-    float core = max(blade, tip);
-    float a = saturate(core + 0.45 * glow) * slashParams.z;
-    float3 rgb = lerp(trailCoreColor.rgb, float3(1,1,1), 0.4 + 0.6 * core);
+    float across = dot(rel, float2(-axis.y, axis.x));
+    float scale = min(radius, 7.0 * dpi);
+    float2 q = float2(along / (along < 0.0 ? 1.85 : 0.84), across / 0.63) / scale;
+    float d2 = dot(q, q);
+    float highlight = 1.0 - smoothstep(0.0, 1.0, d2);
+    float glow = 1.0 - smoothstep(0.0, 2.2, d2);
+    float core = max(blade, highlight);
+    float a = (0.86 * core + 0.14 * glow) * slashParams.z;
+    float3 rgb = lerp(trailCoreColor.rgb, float3(1,1,1), 0.30 + 0.65 * core);
     return float4(rgb * a, a);
 }
 )HLSL";
