@@ -698,7 +698,11 @@ void D3DRenderer::FillConstantBuffer(
     cb.variantParams[0] = static_cast<float>(static_cast<int>(cfg.cursorStyle));
     cb.variantParams[1] = static_cast<float>(static_cast<int>(cfg.trailStyle));
     cb.variantParams[2] = snap.timeSec;
-    cb.variantParams[3] = 0.0f;
+    // Continue warming past full morph. Use logical speed so DPI and shutter
+    // duration don't change the palette, even after the shape has saturated.
+    const float range = std::max(1.0f, cfg.morphFullSpeed - cfg.morphStartSpeed);
+    const float t = std::clamp((snap.speedDip - cfg.morphStartSpeed) / (2.0f * range), 0.0f, 1.0f);
+    cb.variantParams[3] = cfg.speedColors ? t * t * (3.0f - 2.0f * t) : 0.0f;
 
     cb.arrowFillColor[0] = theme.arrowFill.r;
     cb.arrowFillColor[1] = theme.arrowFill.g;
@@ -953,6 +957,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
             MotionSnapshot snap{};
             snap.dpiScale = dpi;
             snap.timeSec = 1.85f;
+            snap.speedDip = m * (2.0f * cfg.morphFullSpeed - cfg.morphStartSpeed);
             snap.headX = cx;
             snap.headY = cy;
             snap.morph = m;

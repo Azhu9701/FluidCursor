@@ -40,6 +40,7 @@ enum CtrlId : int {
     IDC_CHK_FULLSCREEN   = 2204,
     IDC_CHK_AUTOSTART    = 2205,
     IDC_CHK_HIDE_TRAY    = 2206,
+    IDC_CHK_EFFECT_FIRST = 2220,
     IDC_BTN_UIACCESS     = 2210,
 
     IDC_BTN_RESET        = 2300,
@@ -237,7 +238,14 @@ void SettingsUI::CreateControls(HWND hwnd) {
     addCtrl(L"STATIC", L"修改即时生效", SS_RIGHT, 415, 16, 105, 18, 0, fontRegular_);
 
     // --- Section 1: Appearance & Custom HEX Colors ---
-    addCtrl(L"BUTTON", L"外观主题与自定义样式", BS_GROUPBOX, 16, 42, 508, 126, 0, fontBold_);
+    addCtrl(L"BUTTON", L"外观与高速特效", BS_GROUPBOX, 16, 42, 508, 152, 0, fontBold_);
+    effects_.clear();
+    auto addEffect = [&](const wchar_t* label, bool AppConfig::* flag) {
+        const int col = static_cast<int>(effects_.size());
+        HWND check = addCtrl(L"BUTTON", label, BS_AUTOCHECKBOX | WS_TABSTOP,
+                             32 + col * 164, 112, 148, 21, IDC_CHK_EFFECT_FIRST + col, fontRegular_);
+        effects_.push_back({check, flag});
+    };
 
     addCtrl(L"STATIC", L"颜色主题", SS_LEFT, 32, 64, 140, 18, 0, fontRegular_);
     addCtrl(L"STATIC", L"指针样式", SS_LEFT, 196, 64, 140, 18, 0, fontRegular_);
@@ -246,6 +254,7 @@ void SettingsUI::CreateControls(HWND hwnd) {
     cmbPreset_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 32, 84, 152, 160, IDC_CMB_PRESET, fontRegular_);
     const wchar_t* presets[] = { L"极简雾白", L"Skydive 冰蓝", L"墨曜暗灰", L"极轻幽影", L"自定义 HEX" };
     for (const wchar_t* s : presets) SendMessageW(cmbPreset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    addEffect(L"速度分级配色", &AppConfig::speedColors);
 
     cmbCursorStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 196, 84, 152, 160, IDC_CMB_CURSOR_STYLE, fontRegular_);
     const wchar_t* cStyles[] = { L"Skydive 圆角无柄", L"经典带柄锐角", L"osu! 圆环准星", L"极简悬浮光点" };
@@ -255,16 +264,16 @@ void SettingsUI::CreateControls(HWND hwnd) {
     const wchar_t* tStyles[] = { L"液态彗星流光", L"霓虹辉光丝带", L"osu! 光点尾迹", L"极细轻盈丝线", L"流体虹彩涡流" };
     for (const wchar_t* s : tStyles) SendMessageW(cmbTrailStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
-    addCtrl(L"STATIC", L"自定义调色（点击自动启用自定义主题）：", SS_LEFT, 32, 118, 260, 18, 0, fontRegular_);
-    btnColorMain_   = addCtrl(L"BUTTON", L"主体色", BS_OWNERDRAW | WS_TABSTOP, 32, 136, 152, 24, IDC_BTN_COLOR_MAIN, fontRegular_);
-    btnColorAccent_ = addCtrl(L"BUTTON", L"光晕色", BS_OWNERDRAW | WS_TABSTOP, 196, 136, 152, 24, IDC_BTN_COLOR_ACCENT, fontRegular_);
-    btnColorTrail_  = addCtrl(L"BUTTON", L"拖尾色", BS_OWNERDRAW | WS_TABSTOP, 360, 136, 148, 24, IDC_BTN_COLOR_TRAIL, fontRegular_);
+    addCtrl(L"STATIC", L"自定义调色（点击自动启用自定义主题）", SS_LEFT, 32, 138, 260, 18, 0, fontRegular_);
+    btnColorMain_   = addCtrl(L"BUTTON", L"主体色", BS_OWNERDRAW | WS_TABSTOP, 32, 160, 152, 24, IDC_BTN_COLOR_MAIN, fontRegular_);
+    btnColorAccent_ = addCtrl(L"BUTTON", L"光晕色", BS_OWNERDRAW | WS_TABSTOP, 196, 160, 152, 24, IDC_BTN_COLOR_ACCENT, fontRegular_);
+    btnColorTrail_  = addCtrl(L"BUTTON", L"拖尾色", BS_OWNERDRAW | WS_TABSTOP, 360, 160, 148, 24, IDC_BTN_COLOR_TRAIL, fontRegular_);
 
     // --- Section 2: Feel, Morph & Performance Sliders ---
-    addCtrl(L"BUTTON", L"手感、变形与性能调节（拖动滑块实时预览）", BS_GROUPBOX, 16, 176, 508, 280, 0, fontBold_);
+    addCtrl(L"BUTTON", L"手感、变形与性能调节（拖动滑块实时预览）", BS_GROUPBOX, 16, 202, 508, 254, 0, fontBold_);
 
     auto addSlider = [&](int rowIdx, const wchar_t* label, int id, int minV, int maxV, int page) -> SliderRow {
-        int y = 198 + rowIdx * 28;
+        int y = 224 + rowIdx * 25;
         addCtrl(L"STATIC", label, SS_LEFT, 32, y + 3, 128, 18, 0, fontRegular_);
         HWND sld = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 162, y, 256, 24, id, fontRegular_);
         InitTrackBar(sld, minV, maxV, page);
@@ -311,6 +320,9 @@ void SettingsUI::PopulateFromState() {
     suppressEvents_ = true;
 
     SetCheck(chkEnabled_, currentEnabled_);
+    for (const auto& effect : effects_) {
+        SetCheck(effect.check, currentCfg_.*effect.flag);
+    }
     SendMessageW(cmbPreset_, CB_SETCURSEL, static_cast<WPARAM>(static_cast<int>(currentCfg_.preset)), 0);
     SendMessageW(cmbCursorStyle_, CB_SETCURSEL, static_cast<WPARAM>(static_cast<int>(currentCfg_.cursorStyle)), 0);
     SendMessageW(cmbTrailStyle_, CB_SETCURSEL, static_cast<WPARAM>(static_cast<int>(currentCfg_.trailStyle)), 0);
@@ -575,6 +587,15 @@ LRESULT SettingsUI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         const int id = LOWORD(wParam);
         const int code = HIWORD(wParam);
 
+        const size_t effectIndex = static_cast<size_t>(id - IDC_CHK_EFFECT_FIRST);
+        if (code == BN_CLICKED && effectIndex < effects_.size()) {
+            // Read just this flag. Reading all sliders would round fractional
+            // settings and recompute the user's full-morph threshold.
+            const auto& effect = effects_[effectIndex];
+            currentCfg_.*effect.flag = GetCheck(effect.check);
+            if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(currentCfg_, true);
+            return 0;
+        }
         if (id == IDC_CHK_ENABLED && code == BN_CLICKED) {
             currentEnabled_ = GetCheck(chkEnabled_);
             if (callbacks_.onEnabledChanged) callbacks_.onEnabledChanged(currentEnabled_);

@@ -6,6 +6,7 @@
   "trailWidth": 10.50,
   "trailDurationMs": 175.00,
   "trailOpacity": 0.42,
+  "speedColors": true,
   "arrowOpacity": 0.94,
   "morphStartSpeed": 240.00,
   "morphFullSpeed": 1050.00,

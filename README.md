@@ -71,7 +71,8 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 | `arrowSize` | `22.0` | 静止指针逻辑尺寸（DIP，自动按各屏幕 DPI 缩放） |
 | `trailWidth` | `10.5` | 拖尾头部直径（DIP） |
 | `trailDurationMs` | `175.0` | 拖尾存留时长（毫秒；在物理运动模糊模式下作为快门曝光倍率基准） |
-| `trailOpacity` | `0.42` | 拖尾峰值不透明度（`0.05` ~ `1.0`） |
+| `trailOpacity` | `0.42` | 拖尾基础不透明度（`0.05` ~ `1.0`） |
+| `speedColors` | `true` | 速度分级配色。拖尾从两侧的主题色渐变到白色中心，速度越快，白色区域越宽、拖尾越实。按 `Ctrl + Alt + S` 在「外观与高速特效」中单独开关。 |
 | `arrowOpacity` | `0.94` | 静止指针不透明度（`0.20` ~ `1.0`） |
 | `morphStartSpeed` | `240.0` | 开始变形融入拖尾的速度阈值（逻辑 px/s，低于此值零尾迹） |
 | `morphFullSpeed` | `1050.0` | 完全融进拖尾的速度阈值（逻辑 px/s） |

@@ -56,6 +56,7 @@ struct AppConfig {
     float trailWidth = 10.5f;       // Trail head diameter in DIPs
     float trailDurationMs = 175.0f; // Trail lifetime in milliseconds (or shutter scale in physics mode)
     float trailOpacity = 0.42f;     // Peak trail opacity [0.05..1.0]
+    bool speedColors = true;  // Brighten and densify the trail as speed rises
     float arrowOpacity = 0.94f;     // Rest cursor opacity [0.2..1.0]
 
     // Velocity-driven morph tuning (logical DIPs/sec)

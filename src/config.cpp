@@ -349,6 +349,7 @@ bool ConfigManager::Load() {
     ExtractJsonFloat(content, "trailWidth", config_.trailWidth);
     ExtractJsonFloat(content, "trailDurationMs", config_.trailDurationMs);
     ExtractJsonFloat(content, "trailOpacity", config_.trailOpacity);
+    ExtractJsonBool(content, "speedColors", config_.speedColors);
     ExtractJsonFloat(content, "arrowOpacity", config_.arrowOpacity);
     ExtractJsonFloat(content, "morphStartSpeed", config_.morphStartSpeed);
     ExtractJsonFloat(content, "morphFullSpeed", config_.morphFullSpeed);
@@ -417,6 +418,7 @@ bool ConfigManager::Save() const {
     ofs << "  \"trailWidth\": " << config_.trailWidth << ",\n";
     ofs << "  \"trailDurationMs\": " << config_.trailDurationMs << ",\n";
     ofs << "  \"trailOpacity\": " << config_.trailOpacity << ",\n";
+    ofs << "  \"speedColors\": " << (config_.speedColors ? "true" : "false") << ",\n";
     ofs << "  \"arrowOpacity\": " << config_.arrowOpacity << ",\n";
     ofs << "  \"morphStartSpeed\": " << config_.morphStartSpeed << ",\n";
     ofs << "  \"morphFullSpeed\": " << config_.morphFullSpeed << ",\n";

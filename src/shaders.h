@@ -17,7 +17,7 @@ cbuffer FrameCB : register(b0)
     float4 clickState;         // x = clickScale, y = clickPulse [0..1], zw = clickPos local px
     float4 styleParams;        // x = trailPeakOpacity, y = glowBoost, z = trailCount, w = masterOpacity [0..1]
     float4 shapeState;         // x = prevShape, y = currShape, z = shapeBlend [0..1], w = curveSpin [-1..1]
-    float4 variantParams;      // x = cursorStyle (0..3), y = trailStyle (0..4), z = timeSec, w = unused
+    float4 variantParams;      // x = cursorStyle (0..3), y = trailStyle (0..4), z = timeSec, w = speed heat [0..1]
 
     float4 arrowFillColor;     // rgba
     float4 arrowRimColor;      // rgba
@@ -571,7 +571,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float dpi = geomParams.z;
     float showCursor = geomParams.w;
 
-    float trailPeakOpacity = styleParams.x;
+    float heat = variantParams.w;
+    float trailPeakOpacity = lerp(styleParams.x, 1.0, 0.82 * heat);
     float glowBoost = styleParams.y;
     int trailCount = (int)styleParams.z;
 
@@ -627,6 +628,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
     // 2. Evaluate tapered comet / neon / osu beads / fluid vortex trail field
     // ---------------------------------------------------------
     float trailCoreAlpha = 0.0;
+    // Zero on the centerline, one at the edge, independent of DPI and taper.
+    float crossTrail = 1.0;
     float trailGlowAlpha = 0.0;
     float dTrailNear = 1e6;
     float trailNearAlpha = 0.0;
@@ -665,6 +668,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 if (abs(dp.x) > maxR || abs(dp.y) > maxR) continue;
 
                 float dBead = length(dp) - beadR;
+                crossTrail = min(crossTrail, (dBead + beadR) / max(beadR, 0.5));
                 float cov = 1.0 - smoothstep(-aaTrail * 0.5, aaTrail * 1.1, dBead);
                 trailCoreAlpha = max(trailCoreAlpha, cov * nd.w);
 
@@ -732,6 +736,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 }
 
                 float dSeg = dRaw - rSeg;
+                crossTrail = min(crossTrail, dRaw / max(rSeg, 0.5));
                 float cov = 1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dSeg);
                 trailCoreAlpha = max(trailCoreAlpha, cov * aSeg);
 
@@ -781,6 +786,14 @@ float4 PSMain(VSOut inp) : SV_TARGET
         dynamicTrailEdge = lerp(trailEdgeColor.rgb, saturate(irid * 1.15), 0.85);
     }
 
+    // Expand the white center across the local ribbon as speed rises. Preserve
+    // the theme on the shoulders instead of washing out the full silhouette.
+    float profile = 1.0 - smoothstep(0.15 * heat, 0.32 + 0.68 * heat, crossTrail);
+    float3 shoulders = lerp(dynamicTrailCore, dynamicTrailEdge, 0.32 * heat);
+    float3 whiteHot = lerp(trailCoreColor.rgb, float3(1, 1, 1), 0.96);
+    dynamicTrailCore = lerp(shoulders, whiteHot, heat * profile);
+    dynamicTrailEdge = lerp(dynamicTrailEdge, arrowShadowColor.rgb, heat * 0.52);
+
     float gradT = saturate((rel.y + cursorSize * 0.35) / max(cursorSize * 1.1, 1.0));
     float3 restGradRGB = saturate(lerp(arrowFillColor.rgb * 1.04, arrowFillColor.rgb * 0.91, gradT));
     float colorMix = saturate(cursorCov * cursorPresence);
@@ -791,7 +804,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
 
     // Layer A: Subtle trail outer contrast edge / luminous neon or fluid halo
     float haloBoost = (trailStyle == 1 || trailStyle == 4) ? (0.60 + glowBoost * 0.95) : (0.38 + glowBoost * 0.85);
-    float trailHaloA = saturate(trailGlowAlpha * trailEdgeColor.a * haloBoost);
+    float trailHaloA = saturate(trailGlowAlpha * (trailEdgeColor.a * haloBoost + 0.32 * heat));
     if (trailHaloA > 0.0005)
     {
         outRGB = dynamicTrailEdge * trailHaloA;
