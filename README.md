@@ -95,6 +95,8 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 
 默认绿色便携版免安装即可覆盖任务栏、托盘弹窗、Windows 设置与日常应用；如果你还希望指针**直接渲染在开始菜单、Win11 控制栏与系统自带输入法选字框之上**，直接打开设置面板点击 **「一键启用系统界面覆盖」** 即可（内置原生 Win32 资源写入，**无需安装 Windows SDK 或任何外部工具**，仅在本地生成自签名证书并安装至 `C:\Program Files\FluidCursor`，随时可在设置中一键彻底卸载）。
 
+设置面板和安装脚本都会保留安装目录中已有的 `config.json`。只有目标配置不存在时，才从便携版导入设置。更新时请直接运行新版安装脚本，先卸载会删除安装目录及其中的设置。
+
 也支持通过脚本安装或卸载：
 
 ```powershell

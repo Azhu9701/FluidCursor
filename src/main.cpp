@@ -345,7 +345,7 @@ private:
                 parent,
                 L"Windows 系统内核要求窗口具备 UIAccess 权限才能覆盖开始菜单、控制栏与系统输入法选字框。\n\n"
                 L"点击“是”后将请求管理员授权并自动完成（无需安装任何 SDK）：\n"
-                L"1. 复制程序与配置到 C:\\Program Files\\FluidCursor\n"
+                L"1. 更新 C:\\Program Files\\FluidCursor 中的程序。保留已有配置，缺少配置时导入便携版设置\n"
                 L"2. 写入 uiAccess 清单并创建仅本机信任的自签名证书\n"
                 L"3. 自动重启为系统界面覆盖版（可随时在设置中一键彻底卸载）\n\n是否继续？",
                 L"启用系统界面覆盖 (UIAccess)",

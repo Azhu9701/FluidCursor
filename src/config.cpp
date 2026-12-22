@@ -323,8 +323,12 @@ void ConfigManager::TouchWriteTime() {
 bool ConfigManager::Load() {
     std::ifstream ifs(path_);
     if (!ifs.is_open()) {
-        Save();
-        TouchWriteTime();
+        // A locked or unreadable file is not an invitation to truncate it.
+        if (GetFileAttributesW(path_.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) {
+            Save();
+            TouchWriteTime();
+        }
         return false;
     }
     std::stringstream ss;

@@ -41,6 +41,23 @@ std::wstring DirOfPath(const std::wstring& path) {
     return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
 }
 
+// Both install_uiaccess.ps1 and the settings window use this installer.
+// Treat an existing destination as authoritative, including unknown keys.
+bool SeedInstallConfig(const std::wstring& source, const std::wstring& destination) {
+    DWORD attrs = GetFileAttributesW(destination.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) return (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+
+    if (GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        // A standalone executable can start with defaults on its first run.
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    // Never overwrite a file created concurrently by another installer.
+    if (CopyFileW(source.c_str(), destination.c_str(), TRUE)) return true;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
+}
+
 bool EmbedUIAccessManifestInExe(const std::wstring& exePath) {
     HANDLE hUpdate = BeginUpdateResourceW(exePath.c_str(), FALSE);
     if (!hUpdate) return false;
@@ -233,7 +250,13 @@ int UIAccessInstaller::RunElevatedInstall(const std::wstring& sourceExePath, DWO
 
     CreateDirectoryW(installDir.c_str(), nullptr);
 
-    // Copy executable & preserve/migrate user config.json
+    if (!SeedInstallConfig(srcCfg, targetCfg)) {
+        MessageBoxW(nullptr, L"无法初始化安装目录的 config.json，请检查文件和目录权限。未覆盖现有设置。",
+                    L"FluidCursor 系统界面覆盖安装失败", MB_OK | MB_ICONERROR);
+        return 4;
+    }
+
+    // Only replace the executable on subsequent installs.
     bool copied = false;
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (CopyFileW(srcExe.c_str(), targetExe.c_str(), FALSE)) {
@@ -246,10 +269,6 @@ int UIAccessInstaller::RunElevatedInstall(const std::wstring& sourceExePath, DWO
         MessageBoxW(nullptr, L"无法复制 FluidCursor.exe 到 Program Files\\FluidCursor，请先退出正在运行的实例后重试。",
                     L"FluidCursor 系统界面覆盖安装失败", MB_OK | MB_ICONERROR);
         return 1;
-    }
-
-    if (GetFileAttributesW(srcCfg.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        CopyFileW(srcCfg.c_str(), targetCfg.c_str(), FALSE);
     }
 
     // 1. Embed uiAccess="true" manifest directly via pure Win32 Resource API (ZERO Windows SDK / mt.exe needed!)
