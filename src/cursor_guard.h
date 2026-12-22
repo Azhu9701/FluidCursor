@@ -18,7 +18,7 @@ enum class CursorShape : int {
     MoveAll     = 8,  // OCR_SIZEALL     / IDC_SIZEALL
     AppStarting = 9,  // OCR_APPSTARTING / IDC_APPSTARTING (arrow + spinning liquid arc)
     Wait        = 10, // OCR_WAIT        / IDC_WAIT (luminous spinning liquid ring)
-    Grab        = 11, // Browser-owned CSS cursors, not Win32 system slots
+    Grab        = 11, // Application-owned hands have no Win32 system slots
     Grabbing    = 12,
     Count       = 13
 };
@@ -71,7 +71,7 @@ private:
     bool CreateTransparentCursorSlots();
     void SetCursorsHidden(bool hide);
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
-    bool TryBrowserGrab(HCURSOR cursor, POINT point, ULONGLONG now, CursorShape& shape);
+    bool TryGrab(HCURSOR cursor, ULONGLONG now, CursorShape& shape);
     bool IsFullscreenAppActive() const;
     bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost);
@@ -92,7 +92,6 @@ private:
     bool cursorsHidden_ = false;
     bool magInitialized_ = false;
     ULONGLONG retryMagAfter_ = 0;
-    HWND grabWindow_ = nullptr;
     HCURSOR grabCursor_ = nullptr;
     CursorShape cachedGrab_ = CursorShape::Count;
     ULONGLONG grabCacheUntil_ = 0;

@@ -1,6 +1,7 @@
 // Build in a VS x64 developer shell from the repo root:
 // cl /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX tests\browser_grab.cpp user32.lib gdi32.lib dwmapi.lib advapi32.lib
-// Pass one or more paths to chrome.dll / msedge.dll. Only reads resources.
+// Pass paths to chrome.dll / msedge.dll or ieframe.dll (pan hands).
+// Only reads resources, never installs or hides a system cursor.
 #include "../src/cursor_guard.cpp"
 #include <cstdio>
 
@@ -14,7 +15,7 @@ struct Results {
 BOOL CALLBACK CheckCursor(HMODULE module, LPCWSTR, LPWSTR name, LONG_PTR data) {
     auto& result = *reinterpret_cast<Results*>(data);
     CursorShape expected = CursorShape::Count;
-    for (int size : {32, 24, 28, 36, 40, 48, 56, 64, 80, 96, 128, 256}) {
+    for (int size : {32, 16, 18, 20, 21, 22, 24, 25, 26, 27, 28, 36, 40, 48, 56, 64, 80, 96, 128, 256}) {
         auto cursor = static_cast<HCURSOR>(LoadImageW(module, name, IMAGE_CURSOR, size, size, 0));
         if (!cursor) return FALSE;
         auto shape = fc::MatchGrabCursor(cursor);
@@ -37,13 +38,31 @@ BOOL CALLBACK CheckCursor(HMODULE module, LPCWSTR, LPWSTR name, LONG_PTR data) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 2;
-    for (auto id : {IDC_ARROW, IDC_HAND, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_WAIT}) {
+    for (auto id : {IDC_ARROW, IDC_HAND, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_WAIT,
+                    IDC_NO, IDC_HELP, IDC_UPARROW, IDC_SIZEWE, IDC_SIZENS, IDC_APPSTARTING}) {
         if (fc::MatchGrabCursor(LoadCursorW(nullptr, id)) != CursorShape::Count) return 3;
     }
     for (int i = 1; i < argc; ++i) {
         HMODULE module = LoadLibraryExW(argv[i], nullptr,
             LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
         if (!module) return 4;
+        // The Windows pan pair is independent of Chromium's window classes,
+        // resource numbers, hotspot and cursor artwork.
+        if (wcsstr(argv[i], L"ieframe.dll")) {
+            for (int size : {16, 18, 20, 22, 24, 25, 26, 32, 40, 48, 64, 96}) {
+                for (int id : {104, 105}) {
+                    auto hand = static_cast<HCURSOR>(LoadImageW(module, MAKEINTRESOURCEW(id),
+                                                                IMAGE_CURSOR, size, size, 0));
+                    if (!hand) return 6;
+                    const auto shape = fc::MatchGrabCursor(hand);
+                    DestroyCursor(hand);
+                    if (shape != (id == 104 ? CursorShape::Grab : CursorShape::Grabbing)) return 7;
+                }
+            }
+            FreeLibrary(module);
+            std::puts("Windows open and closed pan cursors passed");
+            continue;
+        }
         Results result;
         BOOL ok = EnumResourceNamesW(module, RT_GROUP_CURSOR, CheckCursor, LONG_PTR(&result));
         FreeLibrary(module);
