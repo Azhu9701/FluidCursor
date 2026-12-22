@@ -306,18 +306,20 @@ float sdHandShape(float2 rel, float L)
     return dBody;
 }
 
-// 2: Refined minimalist I-Beam text cursor
-float sdIBeamShape(float2 rel, float L)
+// 2: Retract the serifs, then shorten and thicken the stem at the text hotspot.
+// At full speed all three capsules coincide with the trail head.
+float sdIBeamShape(float2 rel, float L, float rHead, float morph)
 {
-    float halfH = 0.48 * L;
-    float serifW = 0.20 * L;
-    float thick = 0.056 * L;
+    float close = smoothstep(0.0, 0.96, morph);
+    float halfH = 0.48 * L * (1.0 - close);
+    float serifW = 0.20 * L * (1.0 - smoothstep(0.0, 0.68, morph));
+    float thick = lerp(0.056 * L, rHead, smoothstep(0.12, 0.96, morph));
 
     float dStem = sdSegment(rel, float2(0.0, -halfH), float2(0.0, halfH)) - thick;
     float dTop  = sdSegment(rel, float2(-serifW, -halfH), float2(serifW, -halfH)) - (thick * 0.92);
     float dBot  = sdSegment(rel, float2(-serifW,  halfH), float2(serifW,  halfH)) - (thick * 0.92);
 
-    return smin(dStem, min(dTop, dBot), 0.075 * L);
+    return smin(dStem, min(dTop, dBot), 0.075 * L * (1.0 - close));
 }
 
 // 3..6: Unified rounded double-headed resize arrow along arbitrary axisAngle
@@ -422,12 +424,17 @@ float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrow
         return sdAppStartingShape(rel, L, rHead, arrowAngle, morph, curveSpin, cursorStyle, timeSec);
     }
 
+    [branch]
+    if (shapeId == 2)
+    {
+        return sdIBeamShape(rel, L, rHead, morph);
+    }
+
     float dRest = 1e6;
     [branch]
     switch (shapeId)
     {
     case 1:  dRest = sdHandShape(rel, L); break;
-    case 2:  dRest = sdIBeamShape(rel, L); break;
     case 3:
     case 4:
     case 5:
@@ -480,7 +487,8 @@ float EvalUnifiedCursorSDF(
                                                       : ((prevShape == 1) ? float2(0.14 * L, 0.44 * L) : float2(0.0, 0.0));
     float2 cCurr = (currShape == 0 || currShape == 9) ? float2(0.18 * L, 0.36 * L) * arrowCenterOff
                                                       : ((currShape == 1) ? float2(0.14 * L, 0.44 * L) : float2(0.0, 0.0));
-    float2 centerShift = (cCurr - cPrev);
+    float shapePresence = 1.0 - smoothstep(0.10, 0.86, morph);
+    float2 centerShift = (cCurr - cPrev) * shapePresence;
 
     int passCount = doBlend ? 2 : 1;
     float dRes[2] = { 1e6, 1e6 };
@@ -497,7 +505,7 @@ float EvalUnifiedCursorSDF(
     }
 
     if (!doBlend) return dRes[0];
-    float bridgeBoost = 0.032 * L * sin(shapeBlend * PI);
+    float bridgeBoost = 0.032 * L * sin(shapeBlend * PI) * shapePresence;
     return lerp(dRes[0], dRes[1], shapeBlend) - bridgeBoost;
 }
 )HLSL";
@@ -542,6 +550,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float prevIsArrow = (prevShape == 0 || prevShape == 9) ? arrowCenterStyle : 0.0;
     float currIsArrow = (currShape == 0 || currShape == 9) ? arrowCenterStyle : 0.0;
     float arrowFactor = lerp(prevIsArrow, currIsArrow, shapeBlend);
+    float textFactor = lerp(prevShape == 2 ? 1.0 : 0.0, currShape == 2 ? 1.0 : 0.0, shapeBlend);
 
     // ---------------------------------------------------------
     // 1. Evaluate unified cursor SDF + offset shadow SDF in a single [loop]
@@ -551,8 +560,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float2 rel = pix - head;
     float maxCursorR = cursorSize * 1.55 + 10.0 * dpi;
     bool nearHead = (showCursor > 0.5) && (dot(rel, rel) <= maxCursorR * maxCursorR);
-    float cursorPresence = nearHead ? (1.0 - smoothstep(0.08, 0.85, morph)) : 0.0;
-    float rimPresence    = nearHead ? (1.0 - smoothstep(0.04, 0.62, morph)) : 0.0;
+    float cursorPresence = nearHead ? (1.0 - smoothstep(0.08, 0.85 + 0.14 * textFactor, morph)) : 0.0;
+    float rimPresence    = nearHead ? (1.0 - smoothstep(0.04, 0.62 + 0.32 * textFactor, morph)) : 0.0;
 
     [branch]
     if (nearHead)
@@ -700,18 +709,23 @@ float4 PSMain(VSOut inp) : SV_TARGET
     // ---------------------------------------------------------
     // 3. Unified Single-Pass Composition (Zero Seams / Zero Double-Alpha!)
     // ---------------------------------------------------------
-    float meltStrength = (trailStyle == 2) ? 0.0 : (sin(saturate(morph) * PI) * step(0.02, trailNearAlpha));
-    float dFused = (nearHead && meltStrength > 0.01 && dTrailNear < 1e5)
-        ? smin(dCursor, dTrailNear, meltStrength * rHead * 0.38)
-        : dCursor;
+    // A barely visible trail must not instantly replace a thin stem with a full-width disk.
+    float dFused = dCursor;
+    if (nearHead && trailStyle != 2 && trailNearAlpha > 0.0)
+    {
+        float joined = smin(dCursor, dTrailNear, sin(morph * PI) * rHead * 0.38);
+        float joinWeight = smoothstep(0.0, 0.65, trailNearAlpha) * (1.0 - textFactor) * cursorPresence;
+        dFused = lerp(dCursor, joined, joinWeight);
+    }
 
     float aaCursor = max(0.62, 0.70 * dpi);
     float cursorCov = nearHead
         ? (1.0 - smoothstep(-aaCursor * 0.45, aaCursor * 0.85, dFused))
         : 0.0;
 
-    float cursorMeltMask = nearHead ? (1.0 - smoothstep(0.72, 0.96, morph)) : 0.0;
-    float cursorBodyA = cursorCov * lerp(trailPeakOpacity, arrowFillColor.a, cursorPresence) * cursorMeltMask;
+    // A short shutter can exhaust its samples before the cursor blooms back.
+    // Keep the head through that interval. max() below avoids double opacity.
+    float cursorBodyA = cursorCov * lerp(trailPeakOpacity, arrowFillColor.a, cursorPresence);
     float trailBodyA = trailCoreAlpha * trailPeakOpacity;
 
     float bodyA = saturate(max(trailBodyA, cursorBodyA));

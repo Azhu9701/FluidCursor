@@ -303,7 +303,9 @@ MotionSnapshot MotionEngine::Step(
         return snap;
     }
 
-    float dt = static_cast<float>(std::clamp(nowSec - lastStepSec_, 0.0005, 0.05));
+    // Do not spend the previous idle wait on the first frame of a new movement.
+    const bool starting = morph_ == 0.0f && lastMoveSec_ > lastStepSec_;
+    float dt = static_cast<float>(std::clamp(nowSec - lastStepSec_, 0.0005, starting ? 1.0 / 60.0 : 0.05));
     lastStepSec_ = nowSec;
 
     // Physical per-frame displacement (for motion-blur trail mode)
@@ -465,11 +467,7 @@ MotionSnapshot MotionEngine::Step(
 
     // 5. Cross-shape smooth SDF morph state machine (all 11 unified shapes!)
     if (targetShape != currShape_) {
-        if (morph_ >= 0.78f) {
-            prevShape_ = targetShape;
-            currShape_ = targetShape;
-            shapeBlendRaw_ = 1.0f;
-        } else if (targetShape == prevShape_ && shapeBlendRaw_ < 0.99f) {
+        if (targetShape == prevShape_ && shapeBlendRaw_ < 1.0f) {
             std::swap(prevShape_, currShape_);
             shapeBlendRaw_ = 1.0f - shapeBlendRaw_;
         } else {
@@ -480,15 +478,15 @@ MotionSnapshot MotionEngine::Step(
     }
 
     if (shapeBlendRaw_ < 1.0f) {
-        shapeBlendRaw_ = std::min(1.0f, shapeBlendRaw_ + dt / kShapeTransitionSec);
+        shapeBlendRaw_ = std::min(1.0f, shapeBlendRaw_ + std::min(dt, 1.0f / 30.0f) / kShapeTransitionSec);
         if (shapeBlendRaw_ >= 0.999f) {
             shapeBlendRaw_ = 1.0f;
             prevShape_ = currShape_;
         }
     }
 
-    float invT = 1.0f - shapeBlendRaw_;
-    float shapeEased = 1.0f - invT * invT * invT;
+    // Symmetric easing keeps the same shape when a text boundary reverses the transition.
+    float shapeEased = SmoothStep(0.0f, 1.0f, shapeBlendRaw_);
     float shapeBreathScale = 1.0f + 0.055f * std::sin(shapeEased * kPi) * (1.0f - morph_);
 
     // 6. Rock-solid aiming orientation + CW/CCW winding-aware bloom recovery

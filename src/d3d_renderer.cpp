@@ -1056,11 +1056,11 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
 bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const AppConfig& baseCfg) {
     if (!device_ || !context_) return false;
 
-    // 11 unified shapes + 1 cross-morph transition = 12 cells (6x2 grid)
+    // Two rows of shapes and a third row showing the text stem folding into the head.
     const UINT cellW = 240;
     const UINT cellH = 220;
     const UINT cols = 6;
-    const UINT rows = 2;
+    const UINT rows = 3;
     const UINT totalW = cellW * cols;
     const UINT totalH = cellH * rows;
 
@@ -1107,7 +1107,7 @@ bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const App
         { 6, 6, 1.0f }, { 7, 7, 1.0f }, { 8, 8, 1.0f }, { 9, 9, 1.0f }, { 10, 10, 1.0f }, { 0, 1, 0.50f }
     };
 
-    for (UINT idx = 0; idx < 12; ++idx) {
+    for (UINT idx = 0; idx < rows * cols; ++idx) {
         UINT r = idx / cols;
         UINT c = idx % cols;
         float cx = static_cast<float>(c * cellW + cellW / 2);
@@ -1122,9 +1122,14 @@ bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const App
         snap.arrowAngle = MotionEngine::kRestAngleRad;
         snap.clickScale = 1.0f;
         snap.masterOpacity = 1.0f;
-        snap.prevShape = cells[idx].prevS;
-        snap.currShape = cells[idx].currS;
-        snap.shapeBlend = cells[idx].blend;
+        if (r == 2) {
+            snap.prevShape = snap.currShape = static_cast<int>(CursorShape::IBeam);
+            snap.morph = static_cast<float>(c) / (cols - 1);
+        } else {
+            snap.prevShape = cells[idx].prevS;
+            snap.currShape = cells[idx].currS;
+            snap.shapeBlend = cells[idx].blend;
+        }
         snap.minX = static_cast<float>(c * cellW + 4);
         snap.minY = static_cast<float>(r * cellH + 4);
         snap.maxX = static_cast<float>((c + 1) * cellW - 4);
