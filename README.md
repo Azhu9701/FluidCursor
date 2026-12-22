@@ -77,7 +77,7 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 | `morphInMs` | `60.0` | 加速融入拖尾的过渡时间（毫秒） |
 | `morphOutMs` | `120.0` | 停下恢复指针的过渡时间（毫秒） |
 | `hideSystemArrow` | `true` | 是否接管并隐藏系统原生指针实现融合变形 |
-| `pauseInFullscreen` | `true` | 全屏游戏/视频自动暂停 |
+| `pauseInFullscreen` | `true` | 全屏游戏和独立播放器自动暂停。Chrome、Edge、Firefox 等常见浏览器的网页全屏继续显示流动指针，播放器主动隐藏指针时仍跟随隐藏。未识别的浏览器可关闭此项。 |
 | `clickPulse` | `true` | 点击时微缩按压与柔和光环反馈 |
 | `directionalRecovery` | `true` | 根据轨迹顺/逆时针弧线方向启用惯性回正与非对称展翼动效 |
 | `physicsMotionBlur` | `false` | 启用物理运动模糊模式（直接按上一帧到当前帧位移长度与帧间隔计算拖尾） |

@@ -290,7 +290,7 @@ void SettingsUI::CreateControls(HWND hwnd) {
     chkClickPulse_  = addCtrl(L"BUTTON", L"点击微光波纹反馈",               BS_AUTOCHECKBOX | WS_TABSTOP, 32,  534, 234, 20, IDC_CHK_CLICK_PULSE,  fontRegular_);
 
     chkHideArrow_   = addCtrl(L"BUTTON", L"移动时隐藏原生指针（融合）",     BS_AUTOCHECKBOX | WS_TABSTOP, 276, 486, 234, 20, IDC_CHK_HIDE_ARROW,   fontRegular_);
-    chkFullscreen_  = addCtrl(L"BUTTON", L"全屏游戏/视频自动暂停",          BS_AUTOCHECKBOX | WS_TABSTOP, 276, 510, 234, 20, IDC_CHK_FULLSCREEN,   fontRegular_);
+    chkFullscreen_  = addCtrl(L"BUTTON", L"全屏自动暂停（浏览器除外）",      BS_AUTOCHECKBOX | WS_TABSTOP, 276, 510, 234, 20, IDC_CHK_FULLSCREEN,   fontRegular_);
     chkAutoStart_   = addCtrl(L"BUTTON", L"开机自动启动",                   BS_AUTOCHECKBOX | WS_TABSTOP, 276, 534, 234, 20, IDC_CHK_AUTOSTART,    fontRegular_);
 
     chkHideTray_    = addCtrl(L"BUTTON", L"隐藏托盘图标（按 Ctrl+Alt+S 或再次运行 FluidCursor 打开设置）",

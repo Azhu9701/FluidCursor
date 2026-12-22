@@ -135,6 +135,21 @@ bool IsSecuritySystemProcessName(const wchar_t* exeName) {
     return false;
 }
 
+// Chromium's window class is shared with Electron games. Only exempt browser
+// executables, even for popup video windows that have no browser chrome.
+bool IsBrowserProcessName(const wchar_t* name) {
+    static constexpr const wchar_t* browsers[] = {
+        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"brave.exe", L"chromium.exe",
+        L"vivaldi.exe", L"opera.exe", L"arc.exe", L"zen.exe", L"waterfox.exe",
+        L"360se.exe", L"360chrome.exe", L"360chromex.exe", L"qqbrowser.exe",
+        L"sogouexplorer.exe", L"maxthon.exe", L"floorp.exe"
+    };
+    for (const auto* browser : browsers) {
+        if (EqualsIgnoreCase(name, browser)) return true;
+    }
+    return false;
+}
+
 bool IsCollapsedAutoHideTaskbarStrip(HWND hwnd) {
     wchar_t cls[64]{};
     if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
@@ -309,10 +324,9 @@ bool CursorGuard::DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) con
     return false;
 }
 
-bool CursorGuard::IsFullscreenAppActive() const {
+bool CursorGuard::IsFullscreenAppActive(HWND fg) const {
     // Pure local Win32 check (zero Explorer/Shell RPC like SHQueryUserNotificationState,
     // which can block when installers refresh Shell icons or Explorer is busy).
-    HWND fg = GetForegroundWindow();
     if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
 
     wchar_t cls[64]{};
@@ -340,7 +354,18 @@ bool CursorGuard::IsFullscreenAppActive() const {
         wr.top <= mi.rcMonitor.top &&
         wr.right >= mi.rcMonitor.right &&
         wr.bottom >= mi.rcMonitor.bottom) {
-        return !IsWindowCloaked(fg);
+        if (IsWindowCloaked(fg)) return false;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) return true;
+        wchar_t path[1024]{};
+        DWORD length = static_cast<DWORD>(std::size(path));
+        const BOOL found = QueryFullProcessImageNameW(process, 0, path, &length);
+        CloseHandle(process);
+        if (!found) return true;
+        const wchar_t* slash = wcsrchr(path, L'\\');
+        return !IsBrowserProcessName(slash ? slash + 1 : path);
     }
     return false;
 }
@@ -548,9 +573,11 @@ CursorGuardState CursorGuard::Update(
 
     const ULONGLONG nowMs = GetTickCount64();
     if (pauseInFullscreen) {
-        if (nowMs - lastFullscreenCheckMs_ >= 250) {
+        HWND foreground = GetForegroundWindow();
+        if (foreground != lastForeground_ || nowMs - lastFullscreenCheckMs_ >= 250) {
+            lastForeground_ = foreground;
             lastFullscreenCheckMs_ = nowMs;
-            cachedFullscreen_ = IsFullscreenAppActive();
+            cachedFullscreen_ = IsFullscreenAppActive(foreground);
         }
         if (cachedFullscreen_) {
             SetCursorsHidden(false);

@@ -260,7 +260,7 @@ void TrayUI::ShowContextMenu(
     AppendMenuW(menu, MF_STRING | (cfg.clickPulse ? MF_CHECKED : 0),
                 CMD_TOGGLE_CLICK_PULSE, L"点击微光波纹反馈");
     AppendMenuW(menu, MF_STRING | (cfg.pauseInFullscreen ? MF_CHECKED : 0),
-                CMD_TOGGLE_FULLSCREEN, L"全屏游戏/视频自动暂停");
+                CMD_TOGGLE_FULLSCREEN, L"全屏自动暂停（浏览器除外）");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (uiAccessActive ? MF_CHECKED : 0),
