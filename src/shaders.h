@@ -17,7 +17,7 @@ cbuffer FrameCB : register(b0)
     float4 clickState;         // x = clickScale, y = clickPulse [0..1], zw = clickPos local px
     float4 styleParams;        // x = trailPeakOpacity, y = glowBoost, z = trailCount, w = masterOpacity [0..1]
     float4 shapeState;         // x = prevShape, y = currShape, z = shapeBlend [0..1], w = curveSpin [-1..1]
-    float4 variantParams;      // x = cursorStyle (0..3), y = trailStyle (0..4), z = timeSec, w = unused
+    float4 variantParams;      // x = cursorStyle (0..3), y = trailStyle (0..4), z = timeSec, w = speed heat [0..1]
 
     float4 arrowFillColor;     // rgba
     float4 arrowRimColor;      // rgba
@@ -521,7 +521,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float dpi = geomParams.z;
     float showCursor = geomParams.w;
 
-    float trailPeakOpacity = styleParams.x;
+    float heat = variantParams.w;
+    float trailPeakOpacity = lerp(styleParams.x, 1.0, 0.82 * heat);
     float glowBoost = styleParams.y;
     int trailCount = (int)styleParams.z;
 
@@ -725,6 +726,12 @@ float4 PSMain(VSOut inp) : SV_TARGET
         dynamicTrailEdge = lerp(trailEdgeColor.rgb, saturate(irid * 1.15), 0.85);
     }
 
+    // Retain a cool, theme-tinted tail and a contrasting edge on light desktops.
+    float3 whiteHot = lerp(trailCoreColor.rgb, float3(1, 1, 1), 0.90);
+    float localHeat = heat * lerp(0.40, 1.0, max(trailCoreAlpha, cursorCov));
+    dynamicTrailCore = lerp(dynamicTrailCore, whiteHot, localHeat);
+    dynamicTrailEdge = lerp(dynamicTrailEdge, arrowShadowColor.rgb, heat * 0.52);
+
     float gradT = saturate((rel.y + cursorSize * 0.35) / max(cursorSize * 1.1, 1.0));
     float3 restGradRGB = saturate(lerp(arrowFillColor.rgb * 1.04, arrowFillColor.rgb * 0.91, gradT));
     float colorMix = saturate(cursorCov * cursorPresence);
@@ -735,7 +742,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
 
     // Layer A: Subtle trail outer contrast edge / luminous neon or fluid halo
     float haloBoost = (trailStyle == 1 || trailStyle == 4) ? (0.60 + glowBoost * 0.95) : (0.38 + glowBoost * 0.85);
-    float trailHaloA = saturate(trailGlowAlpha * trailEdgeColor.a * haloBoost);
+    float trailHaloA = saturate(trailGlowAlpha * (trailEdgeColor.a * haloBoost + 0.32 * heat));
     if (trailHaloA > 0.0005)
     {
         outRGB = dynamicTrailEdge * trailHaloA;
