@@ -28,6 +28,11 @@ if (-not $SourceExe -or -not (Test-Path $SourceExe)) {
 }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+# The built-in installer copies config.json only if the destination is missing.
+$installedConfig = Join-Path $env:ProgramFiles "FluidCursor\config.json"
+if (Test-Path -LiteralPath $installedConfig -PathType Leaf) {
+    Write-Host "Keeping existing settings in $installedConfig" -ForegroundColor Cyan
+}
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Requesting Administrator elevation for UIAccess installation..." -ForegroundColor Cyan
     Start-Process -FilePath $SourceExe -ArgumentList "--install-uiaccess `"$SourceExe`" 0" -Verb RunAs
