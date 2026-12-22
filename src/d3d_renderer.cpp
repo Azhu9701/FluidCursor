@@ -1056,11 +1056,11 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
 bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const AppConfig& baseCfg) {
     if (!device_ || !context_) return false;
 
-    // Two rows of shapes and a third row showing the text stem folding into the head.
+    // Two rows of system shapes, row 3 for I-Beam folding, row 4 for browser grab transition.
     const UINT cellW = 240;
     const UINT cellH = 220;
     const UINT cols = 6;
-    const UINT rows = 3;
+    const UINT rows = 4;
     const UINT totalW = cellW * cols;
     const UINT totalH = cellH * rows;
 
@@ -1125,6 +1125,10 @@ bool D3DRenderer::RenderShapesShowcase(const std::wstring& outPngPath, const App
         if (r == 2) {
             snap.prevShape = snap.currShape = static_cast<int>(CursorShape::IBeam);
             snap.morph = static_cast<float>(c) / (cols - 1);
+        } else if (r == 3) {
+            snap.prevShape = static_cast<int>(CursorShape::Grab);
+            snap.currShape = static_cast<int>(CursorShape::Grabbing);
+            snap.shapeBlend = static_cast<float>(c) / (cols - 1);
         } else {
             snap.prevShape = cells[idx].prevS;
             snap.currShape = cells[idx].currS;

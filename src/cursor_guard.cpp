@@ -1,10 +1,16 @@
 #include "cursor_guard.h"
 
 #include <dwmapi.h>
+#include <magnification.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstdint>
 #include <cstring>
 #include <cwctype>
+
+#pragma comment(lib, "Magnification.lib")
 
 namespace fc {
 
@@ -17,7 +23,7 @@ struct SlotSpec {
     CursorShape shape;
 };
 
-static const SlotSpec kSlots[static_cast<size_t>(CursorShape::Count)] = {
+static const SlotSpec kSlots[] = {
     { 32512, IDC_ARROW,       CursorShape::Arrow       }, // OCR_NORMAL
     { 32649, IDC_HAND,        CursorShape::Hand        }, // OCR_HAND
     { 32513, IDC_IBEAM,       CursorShape::IBeam       }, // OCR_IBEAM
@@ -30,6 +36,226 @@ static const SlotSpec kSlots[static_cast<size_t>(CursorShape::Count)] = {
     { 32650, IDC_APPSTARTING, CursorShape::AppStarting }, // OCR_APPSTARTING
     { 32514, IDC_WAIT,        CursorShape::Wait        }  // OCR_WAIT
 };
+static_assert(std::size(kSlots) == static_cast<size_t>(CursorShape::Grab));
+
+// The render thread normally owns this override. The emergency entry point
+// can also run on the UI thread. Never show a cursor we did not suppress.
+std::atomic<bool> grabHidden{false};
+
+void RestoreGrabCursor() {
+    if (grabHidden.exchange(false) && !MagShowSystemCursor(TRUE)) {
+        grabHidden.store(true); // Retry after a secure desktop switch.
+    }
+}
+
+// Inspect the visible glyph, not its owning window or resource ID. The same
+// hand may arrive in a larger transparent bitmap or with inverted colors.
+struct GrabFeatures {
+    uint64_t silhouette = 0;
+    uint64_t interior = 0;
+    int aspect = 0;
+    uint32_t smallKey = 0;
+};
+
+GrabFeatures MeasureGrab(DWORD* pixels, int w, int h, int hotX, int hotY) {
+    // Drawing on both black and white lets us distinguish transparent pixels
+    // from actual black ink for monochrome, masked and alpha cursors alike.
+    auto luminance = [](DWORD p) {
+        return (int(p & 255) + 2 * int((p >> 8) & 255) + int((p >> 16) & 255)) / 4;
+    };
+    int left = w, top = h, right = 0, bottom = 0;
+    for (int i = 0; i < w * h; ++i) {
+        const int black = luminance(pixels[i]);
+        const int white = luminance(pixels[i + w * h]);
+        const int transmission = white - black;
+        pixels[i] = 0;
+        if (transmission > 127 || transmission < 0) continue;
+        pixels[i] = (black + white >= 255) ? 2 : 1;
+        left = std::min(left, i % w);
+        right = std::max(right, i % w);
+        top = std::min(top, i / w);
+        bottom = std::max(bottom, i / w);
+    }
+    const int width = right - left + 1, height = bottom - top + 1;
+    if (width < 6 || height < 6 || hotX < left || hotX > right ||
+        hotY < top || hotY > bottom) return {};
+
+    GrabFeatures result{};
+    // At small sizes a one-pixel finger gap may disappear entirely. Keep
+    // an exact FNV-1a key of the cropped, palette-independent pixel classes.
+    if (width <= 16 && height <= 16) {
+        uint32_t key = (2166136261u ^ (width * 256 + height)) * 16777619u;
+        DWORD outline = 0;
+        for (int y = top; y <= bottom; ++y) {
+            for (int x = left; x <= right; ++x) {
+                const DWORD p = pixels[y * w + x];
+                if (p && !outline) outline = p;
+                key = (key ^ (!p ? 0u : p == outline ? 1u : 2u)) * 16777619u;
+            }
+        }
+        result.smallKey = key;
+    }
+    if (width < 9 || height < 9) return result;
+
+    // Pool a 32x32 normalized sampling grid into 8x8 cells. The outer mask
+    // locates the thumb and knuckles. Interior contrast captures finger gaps.
+    int light[64]{}, dark[64]{};
+    int palmBalance = 0;
+    for (int y = 0; y < 32; ++y) {
+        const int row = (top + (2 * y + 1) * height / 64) * w + left;
+        for (int x = 0; x < 32; ++x) {
+            const DWORD p = pixels[row + (2 * x + 1) * width / 64];
+            if (!p) continue;
+            const int cell = (y / 4) * 8 + x / 4;
+            if (p == 2) ++light[cell];
+            else ++dark[cell];
+            if (x >= 10 && x < 22 && y >= 16 && y < 24)
+                palmBalance += p == 2 ? 1 : -1;
+        }
+    }
+    // A circular brush and a closed hand can have nearly identical outlines.
+    // Require a solid palm and separated fingers above it before matching.
+    if (std::abs(palmBalance) < 54) return result;
+    const DWORD fill = palmBalance > 0 ? 2 : 1;
+    if (pixels[(top + height / 2) * w + left + width / 2] != fill) return result;
+    int fingers = 0;
+    for (int y = top; y < top + height * 2 / 5 && fingers < 3; ++y) {
+        int runs = 0;
+        bool inside = false;
+        for (int x = left; x <= right; ++x) {
+            const bool next = pixels[y * w + x] == fill;
+            if (next && !inside) ++runs;
+            inside = next;
+        }
+        fingers = std::max(fingers, runs);
+    }
+    if (fingers < (height < 15 ? 2 : 3)) return result;
+    result.aspect = 100 * width / height;
+    for (int i = 0; i < 64; ++i) {
+        if (light[i] + dark[i] >= 8) result.silhouette |= 1ULL << i;
+        if ((palmBalance >= 0 ? light[i] : dark[i]) >= 8) result.interior |= 1ULL << i;
+    }
+    return result;
+}
+
+GrabFeatures ReadGrabFeatures(HCURSOR cursor) {
+    ICONINFO info{};
+    if (!GetIconInfo(cursor, &info)) return {};
+    BITMAP mask{};
+    if (info.hbmMask) {
+        GetObjectW(info.hbmMask, sizeof(mask), &mask);
+        DeleteObject(info.hbmMask);
+    }
+    const bool monochrome = !info.hbmColor;
+    const int width = mask.bmWidth, height = monochrome ? mask.bmHeight / 2 : mask.bmHeight;
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    if (info.fIcon || width < 9 || height < 9 || width > 256 || height > 256) return {};
+    // Undo Windows' enlargement of square color resources. Monochrome
+    // cursors can lose their single-pixel finger gaps if rescaled again.
+    const bool scaled = !monochrome && width == height && width > 32;
+    const int w = scaled ? 32 : width;
+    const int h = scaled ? 32 : height;
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -2 * h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return {};
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = bitmap ? SelectObject(dc, bitmap) : nullptr;
+    GrabFeatures features{};
+    if (old && bits) {
+        auto pixels = static_cast<DWORD*>(bits);
+        std::fill_n(pixels, w * h, 0u);
+        std::fill_n(pixels + w * h, w * h, 0xffffffu);
+        if (DrawIconEx(dc, 0, 0, cursor, w, h, 0, nullptr, DI_NORMAL) &&
+            DrawIconEx(dc, 0, h, cursor, w, h, 0, nullptr, DI_NORMAL) && GdiFlush()) {
+            features = MeasureGrab(pixels, w, h, MulDiv(info.xHotspot, w, width), MulDiv(info.yHotspot, h, height));
+        }
+    }
+    if (old) SelectObject(dc, old);
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    return features;
+}
+
+uint64_t MirrorCells(uint64_t cells) {
+    // Reverse bits within each of the eight rows for left-handed variants.
+    constexpr uint64_t a = 0x5555555555555555ULL, b = 0x3333333333333333ULL, c = 0x0f0f0f0f0f0f0f0fULL;
+    cells = ((cells >> 1) & a) | ((cells & a) << 1);
+    cells = ((cells >> 2) & b) | ((cells & b) << 2);
+    return ((cells >> 4) & c) | ((cells & c) << 4);
+}
+
+CursorShape MatchGrabCursor(HCURSOR cursor) {
+    const GrabFeatures glyph = ReadGrabFeatures(cursor);
+    if (glyph.smallKey) {
+        // Downsampled 16..27 px resources that lose distinguishing detail.
+        // Only exact pixel-class matches bypass the normal geometry checks.
+        static constexpr uint32_t smallOpen[] = {
+            0xebac08ae, 0x08246a93, 0x4c6da6a2, 0x35a3b480, 0x12c590e4, // Chromium
+            0x703fd1fa, 0x857691cf, 0xaa905687, 0xe13fa840, 0x54586182, 0x2276e3f6, 0x0f3422be, // Windows
+            0x3938f6ab, 0xe9902f22, 0xc78566e2, 0x4f0e852f, 0x6cc5f305, // Monochrome
+            0x386a8b1f, 0x091b6322, 0x8d77159d, 0x9078cfe5,
+        };
+        static constexpr uint32_t smallClosed[] = {
+            0x16e15e5e, 0x9eb4e68e, 0x3e121ab5, 0x94aa215d, // Chromium
+            0x0e8bba89, 0xd8ff074f, 0x8b112a57, 0xd2ed5d55,
+            0x0c8fffa4, 0x4302f12c, 0xc9e43fbe, 0xca62be22, 0x981f3dac, // Windows
+            0x3a49cbe2, 0xda61d39a, 0x4e99e0c7, 0xbd6e4f86, 0x2e8fec8d,
+        };
+        for (auto key : smallOpen) if (glyph.smallKey == key) return CursorShape::Grab;
+        for (auto key : smallClosed) if (glyph.smallKey == key) return CursorShape::Grabbing;
+    }
+    if (!glyph.aspect) return CursorShape::Count;
+    // Coarse silhouette, fill and width/height (%) from the cursor families.
+    // Include low-DPI variants where downsampling removes a finger gap.
+    static constexpr GrabFeatures open[] = {
+        {0x3c7c7efffcfc7c30ULL, 0x183c7e7ff8383410ULL, 100}, // Chromium
+        {0x7c7efffffcfcfe7cULL, 0x387c7efff8787c10ULL, 100},
+        {0x3c7c7efffffc7c38ULL, 0x183c7e7e7cfc3400ULL, 100},
+        {0x78fcfefffcfcfc38ULL, 0x307cfefaf8f83810ULL, 75},  // Qt
+        {0x7c7efefffcfc7e18ULL, 0x387c7efcfcfc3400ULL, 85},  // Windows pan
+        {0x7c7c7efffffe7e38ULL, 0x383c7e7efcbc3e00ULL, 100}, // Monochrome open hand
+        {0x7c7e7e7ffffe7e3eULL, 0x00383e7a782c2a00ULL, 100},
+        {0x787cfefffefc7e10ULL, 0x387c7c7ab8b43400ULL, 100},
+        {0x3c3c7e7ffffe7e18ULL, 0x003c3e7e7d7c3a08ULL, 100},
+        {0x7c7cfefffffc7e38ULL, 0x387c7cfefc343400ULL, 100},
+        {0x3c3c7ffffffefe3eULL, 0x183c3e7ffcfc3a00ULL, 100},
+        {0x383c7e7ffefc3e10ULL, 0x00383c7a78343400ULL, 100},
+    };
+    static constexpr GrabFeatures closed[] = {
+        {0x3e7e7ffffffe7e3cULL, 0x1c3c7e7ffe7c3c00ULL, 100}, // Chromium
+        {0x3c7e7efffffe7e3cULL, 0x001c3e7e7e3c3c18ULL, 100},
+        {0x3c7e7f7ffefe7c10ULL, 0x003c7e7e7c7c2000ULL, 100},
+        {0x3e7efffffffe7e08ULL, 0x003e7f7ffe2c2c00ULL, 108},
+        {0x3e7f7fffffffff7eULL, 0x1c3e7f7ffffe2e28ULL, 100},
+        {0x3c7effffffff7e3cULL, 0x187c7efffffc3c04ULL, 100}, // Qt
+        {0x7c7cfefffffc7c38ULL, 0x387c7e7efcfc3c00ULL, 106}, // Windows pan
+        {0x7cfefefffffefe38ULL, 0x787c7efefcfc7c00ULL, 100},
+    };
+    const uint64_t mirrorOuter = MirrorCells(glyph.silhouette), mirrorInner = MirrorCells(glyph.interior);
+    auto distance = [&](const auto& family) {
+        int best = 128;
+        for (const auto& ref : family) {
+            int normal = std::popcount(glyph.silhouette ^ ref.silhouette) + std::popcount(glyph.interior ^ ref.interior);
+            int mirrored = std::popcount(mirrorOuter ^ ref.silhouette) + std::popcount(mirrorInner ^ ref.interior);
+            best = std::min(best, std::min(normal, mirrored) + std::abs(glyph.aspect - ref.aspect) / 3);
+        }
+        return best;
+    };
+    // Mirror-symmetric pan/scroll indicators can look like Qt's fist.
+    if (glyph.silhouette == mirrorOuter && glyph.interior == mirrorInner) return CursorShape::Count;
+    const int opened = distance(open), folded = distance(closed);
+    // Prefer the original pointer over a weak or ambiguous match. Allow
+    // at most ten differing cells across the two masks including aspect cost.
+    if (std::min(opened, folded) > 10 || opened == folded) return CursorShape::Count;
+    return opened < folded ? CursorShape::Grab : CursorShape::Grabbing;
+}
 
 bool IsWindowCloaked(HWND hwnd) {
     DWORD cloaked = 0;
@@ -234,6 +460,12 @@ void CursorGuard::Shutdown() {
     selfBandQueried_ = false;
     lastRestoreAttemptMs_ = 0;
     EmergencyRestoreSystemCursors();
+    if (magInitialized_) {
+        MagUninitialize();
+        magInitialized_ = false;
+        grabHidden.store(false);
+    }
+    grabCacheUntil_ = retryMagAfter_ = 0;
 
     for (size_t i = 0; i < kSlotCount; ++i) {
         if (transparentCursors_[i]) {
@@ -250,10 +482,12 @@ void CursorGuard::Shutdown() {
 }
 
 void CursorGuard::EmergencyRestoreSystemCursors() {
+    RestoreGrabCursor();
     SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 }
 
 void CursorGuard::SetCursorsHidden(bool hide) {
+    if (!hide) RestoreGrabCursor();
     if (!initialized_ || cursorsHidden_ == hide) return;
 
     if (hide) {
@@ -316,6 +550,35 @@ void CursorGuard::SetCursorsHidden(bool hide) {
             lastRestoreAttemptMs_ = 0;
         }
     }
+}
+
+bool CursorGuard::TryGrab(HCURSOR cursor, ULONGLONG now, CursorShape& shape) {
+    if (!cursor || !initialized_ || now < retryMagAfter_) return false;
+    // Cache misses as well as hits, but expire them in case Windows reuses handles.
+    if (cursor != grabCursor_ || now >= grabCacheUntil_) {
+        grabCursor_ = cursor;
+        grabCacheUntil_ = now + 1000;
+        cachedGrab_ = MatchGrabCursor(cursor);
+    }
+    if (cachedGrab_ == CursorShape::Count) return false;
+
+    // An application-owned HCURSOR cannot be hidden via SetSystemCursor. This
+    // temporary override leaves GetCursorInfo intact for the next frame.
+    if (!grabHidden.load()) {
+        if (!magInitialized_) magInitialized_ = MagInitialize() != FALSE;
+        if (!magInitialized_ || !MagShowSystemCursor(FALSE)) {
+            retryMagAfter_ = now + 2000;
+            return false;
+        }
+        grabHidden.store(true);
+    }
+    shape = cachedGrab_;
+    // Some applications keep the open hand set for the entire drag.
+    const int primary = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (shape == CursorShape::Grab && (GetAsyncKeyState(primary) & 0x8000)) {
+        shape = CursorShape::Grabbing;
+    }
+    return true;
 }
 
 bool CursorGuard::DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const {
@@ -630,7 +893,10 @@ CursorGuardState CursorGuard::Update(
     SetCursorsHidden(true);
 
     CursorShape detected = CursorShape::Arrow;
-    if (DetectShapeFromHandle(ci.hCursor, detected)) {
+    const bool standard = DetectShapeFromHandle(ci.hCursor, detected);
+    const bool grab = !standard && TryGrab(ci.hCursor, nowMs, detected);
+    if (!grab) RestoreGrabCursor();
+    if (standard || grab) {
         result.mode = CursorControlMode::CustomCursorAndTrail;
         result.shape = detected;
         return result;

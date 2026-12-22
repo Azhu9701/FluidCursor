@@ -18,7 +18,9 @@ enum class CursorShape : int {
     MoveAll     = 8,  // OCR_SIZEALL     / IDC_SIZEALL
     AppStarting = 9,  // OCR_APPSTARTING / IDC_APPSTARTING (arrow + spinning liquid arc)
     Wait        = 10, // OCR_WAIT        / IDC_WAIT (luminous spinning liquid ring)
-    Count       = 11
+    Grab        = 11, // Application-owned hands have no Win32 system slots
+    Grabbing    = 12,
+    Count       = 13
 };
 
 inline bool IsAnimatedCursorShape(CursorShape s) {
@@ -26,7 +28,7 @@ inline bool IsAnimatedCursorShape(CursorShape s) {
 }
 
 enum class CursorControlMode {
-    CustomCursorAndTrail, // Recognized standard cursor hidden; render unified SDF shape + morph + trail
+    CustomCursorAndTrail, // Recognized cursor hidden; render unified SDF shape + morph + trail
     TrailOnly,            // Custom app cursor (e.g. PS brush) or user chose not to hide system cursors
     Suspended             // Hidden by app/game, fullscreen game, unliftable higher-band/elevated window, or paused
 };
@@ -64,11 +66,12 @@ public:
     bool AreSystemCursorsHidden() const { return cursorsHidden_; }
 
 private:
-    static constexpr size_t kSlotCount = static_cast<size_t>(CursorShape::Count);
+    static constexpr size_t kSlotCount = static_cast<size_t>(CursorShape::Grab);
 
     bool CreateTransparentCursorSlots();
     void SetCursorsHidden(bool hide);
     bool DetectShapeFromHandle(HCURSOR hCur, CursorShape& outShape) const;
+    bool TryGrab(HCURSOR cursor, ULONGLONG now, CursorShape& shape);
     bool IsFullscreenAppActive(HWND fg) const;
     bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
     bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost);
@@ -87,6 +90,11 @@ private:
     bool selfElevated_ = false;
     bool selfUIAccess_ = false;
     bool cursorsHidden_ = false;
+    bool magInitialized_ = false;
+    ULONGLONG retryMagAfter_ = 0;
+    HCURSOR grabCursor_ = nullptr;
+    CursorShape cachedGrab_ = CursorShape::Count;
+    ULONGLONG grabCacheUntil_ = 0;
     bool occludedState_ = false;
     bool cachedZOrderOccluded_ = false;
     HWND cachedHit_ = nullptr;

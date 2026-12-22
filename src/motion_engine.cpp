@@ -465,7 +465,7 @@ MotionSnapshot MotionEngine::Step(
         }
     }
 
-    // 5. Cross-shape smooth SDF morph state machine (all 11 unified shapes!)
+    // 5. Cross-shape smooth SDF morph state machine
     if (targetShape != currShape_) {
         if (targetShape == prevShape_ && shapeBlendRaw_ < 1.0f) {
             std::swap(prevShape_, currShape_);
@@ -485,7 +485,7 @@ MotionSnapshot MotionEngine::Step(
         }
     }
 
-    // Symmetric easing keeps the same shape when a text boundary reverses the transition.
+    // Symmetric easing keeps shapes & fingers in place when reversed mid-transition.
     float shapeEased = SmoothStep(0.0f, 1.0f, shapeBlendRaw_);
     float shapeBreathScale = 1.0f + 0.055f * std::sin(shapeEased * kPi) * (1.0f - morph_);
 
@@ -643,7 +643,13 @@ MotionSnapshot MotionEngine::Step(
     snap.morph = morph_;
     snap.arrowAngle = renderAngle_;
     snap.speedDip = smoothSpeedDip_;
-    snap.clickScale = clickScale_ * shapeBreathScale;
+    // The closing fingers provide press feedback. Keep the palm fixed even
+    // during a quick reversal, and retain the click ripple for both hands.
+    const float normalScale = clickScale_ * shapeBreathScale;
+    auto scaleFor = [normalScale](CursorShape s) {
+        return (s == CursorShape::Grab || s == CursorShape::Grabbing) ? 1.0f : normalScale;
+    };
+    snap.clickScale = std::lerp(scaleFor(prevShape_), scaleFor(currShape_), shapeEased);
     snap.clickPulse = clickPulse;
     snap.clickX = clickPulseX_;
     snap.clickY = clickPulseY_;
