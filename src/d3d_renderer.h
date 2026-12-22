@@ -100,6 +100,8 @@ private:
         float trailCoreColor[4];
         float trailEdgeColor[4];
         float trailNodes[MotionEngine::kMaxShaderTrailPoints][4];
+        float sparkSegments[MotionEngine::kMaxSparks][4];
+        float sparkStyles[MotionEngine::kMaxSparks][4];
     };
 
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

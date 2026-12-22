@@ -72,6 +72,7 @@ struct AppConfig {
     bool physicsMotionBlur = false;   // Frame-displacement motion blur trail mode
     bool hideTrayIcon = false;        // Hide taskbar tray icon (reopen settings via Ctrl+Alt+S or re-launching exe)
     float glowStrength = 0.18f;
+    bool sparkParticles = true;  // Emit short-lived sparks behind fast pointer movement
     float autoHideDelaySec = 0.0f;    // 0 = disabled; >0 = smoothly fade out cursor after N idle seconds
     int maxTrailNodes = 48;           // 12..128 spline nodes (higher = zero segmentation on fast wide arcs)
 

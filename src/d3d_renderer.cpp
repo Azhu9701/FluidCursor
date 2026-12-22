@@ -727,6 +727,19 @@ void D3DRenderer::FillConstantBuffer(
         cb.trailNodes[i][2] = snap.trail[i].radius;
         cb.trailNodes[i][3] = snap.trail[i].alpha;
     }
+    for (size_t i = 0; i < snap.sparks.size() && i < MotionEngine::kMaxSparks; ++i) {
+        const auto& spark = snap.sparks[i];
+        cb.sparkSegments[i][0] = spark.x - originX;
+        cb.sparkSegments[i][1] = spark.y - originY;
+        cb.sparkSegments[i][2] = spark.dx;
+        cb.sparkSegments[i][3] = spark.dy;
+        cb.sparkStyles[i][0] = spark.radius;
+        cb.sparkStyles[i][1] = spark.alpha;
+    }
+}
+
+static UINT InstanceCount(const MotionSnapshot& snap) {
+    return 1u + static_cast<UINT>(std::min(snap.sparks.size(), MotionEngine::kMaxSparks));
 }
 
 bool D3DRenderer::RenderFrame(
@@ -744,7 +757,7 @@ bool D3DRenderer::RenderFrame(
 
     const bool hasAnything = visible &&
                              (snap.masterOpacity > 0.002f) &&
-                             (showArrow || !snap.trail.empty() || snap.clickPulse > 0.001f);
+                             (showArrow || !snap.trail.empty() || !snap.sparks.empty() || snap.clickPulse > 0.001f);
 
     for (auto& m : monitors_) {
         const LONG widthL = m.bounds.right - m.bounds.left;
@@ -817,7 +830,7 @@ bool D3DRenderer::RenderFrame(
             context_->RSSetState(rastState_.Get());
             context_->IASetInputLayout(nullptr);
             context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            context_->Draw(4, 0);
+            context_->DrawInstanced(4, InstanceCount(snap), 0, 0);
         }
 
         // 3. Present clean full frame via FLIP_DISCARD (non-blocking)
@@ -980,6 +993,18 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
                     float alp = (i == 0) ? vis : vis * std::pow(u, 1.25f);
                     snap.trail.push_back({ px, py, rad, alp });
                 }
+                // Replay the preview spline through the live emitter at high speed.
+                if (c == cols - 1 && cfg.sparkParticles) {
+                    MotionEngine emitter;
+                    emitter.Reset(snap.trail.back().x, snap.trail.back().y, 0.0, dpi);
+                    double t = 0.0;
+                    for (int j = N - 2; j >= 0; --j) {
+                        const auto& point = snap.trail[j];
+                        t += 0.090 / (N - 1);
+                        emitter.PushSample(point.x, point.y, t);
+                        snap.sparks = emitter.Step(t, dpi, cfg, true).sparks;
+                    }
+                }
             }
 
             snap.minX = static_cast<float>(c * cellW + 4);
@@ -1011,7 +1036,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
             context_->RSSetState(rastState_.Get());
             context_->IASetInputLayout(nullptr);
             context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            context_->Draw(4, 0);
+            context_->DrawInstanced(4, InstanceCount(snap), 0, 0);
         }
     }
 
