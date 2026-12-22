@@ -146,6 +146,11 @@ bool IsCollapsedAutoHideTaskbarStrip(HWND hwnd) {
     return (rc.right - rc.left <= 4) || (rc.bottom - rc.top <= 4);
 }
 
+bool IsTaskbarThumbnail(HWND hwnd) {
+    wchar_t cls[64]{};
+    return GetClassNameW(hwnd, cls, 64) > 0 && EqualsIgnoreCase(cls, L"TaskListThumbnailWnd");
+}
+
 } // namespace
 
 CursorGuard::CursorGuard() = default;
@@ -464,7 +469,12 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
             break;
         }
     }
-    if (!targetOverlay) return false;
+    // Never suppress the native cursor on an unattached monitor or a hidden overlay.
+    if (!targetOverlay || !IsWindowVisible(targetOverlay) || IsIconic(targetOverlay) ||
+        IsWindowCloaked(targetOverlay)) {
+        cachedZOrderOccluded_ = true;
+        return true;
+    }
 
     // Ground-truth DWM compositor Z-order walk: ONLY yield if a visible, non-cloaked window
     // covering `pt` is ACTUALLY sitting above `targetOverlay` AND cannot be lifted over!
@@ -476,13 +486,15 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
         if (IsOwnOverlay(w, overlayWindows)) continue;
         if (!IsWindowVisible(w) || IsIconic(w)) continue;
 
-        LONG_PTR exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
-        if ((exStyle & WS_EX_TRANSPARENT) && (exStyle & WS_EX_LAYERED)) continue;
-
         RECT wr{};
         if (!GetWindowRect(w, &wr)) continue;
         if (wr.right - wr.left <= 2 || wr.bottom - wr.top <= 2) continue;
         if (!PtInRect(&wr, pt)) continue;
+
+        // A thumbnail may use a transparent layered host while Peek is animating.
+        const bool thumbnail = IsTaskbarThumbnail(w);
+        LONG_PTR exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if (!thumbnail && (exStyle & WS_EX_TRANSPARENT) && (exStyle & WS_EX_LAYERED)) continue;
 
         if (IsWindowCloaked(w)) continue;
 
@@ -505,11 +517,11 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
                 outRequestTopmost = true;
                 lastZOrderPollMs_ = 0;
                 // Brief grace window on first lift attempt so same-band lifts don't flash native cursor
-                if (liftAttemptsForHwnd_ == 1) {
+                if (!thumbnail && liftAttemptsForHwnd_ == 1) {
                     return false;
                 }
             }
-            if (liftAttemptsForHwnd_ == 1 && (nowMs - lastLiftAttemptMs_ < 45)) {
+            if (!thumbnail && liftAttemptsForHwnd_ == 1 && (nowMs - lastLiftAttemptMs_ < 45)) {
                 return false;
             }
         }
