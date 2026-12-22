@@ -27,6 +27,8 @@ cbuffer FrameCB : register(b0)
     float4 slashParams;        // xy = unit tangent, z = blade intensity
 
     float4 trailNodes[128];    // xy = local px, z = radius px, w = normalized alpha [0..1]
+    float4 sparkSegments[32];  // xy = center, zw = half-length vector
+    float4 sparkStyles[32];    // x = radius, y = fading brightness
 };
 
 static const float PI = 3.14159265359;
@@ -35,23 +37,40 @@ struct VSOut
 {
     float4 posH  : SV_POSITION;
     float2 pixPx : TEXCOORD0;
+    nointerpolation float3 spark : TEXCOORD1; // half-length, radius, brightness
 };
 
-VSOut VSMain(uint vid : SV_VertexID)
+VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
 {
+    VSOut o;
     float2 pix;
-    if (vid == 0u)      pix = quadCorners01.xy;
-    else if (vid == 1u) pix = quadCorners01.zw;
-    else if (vid == 2u) pix = quadCorners23.xy;
-    else                pix = quadCorners23.zw;
+    if (instance == 0u)
+    {
+        if (vid == 0u)      pix = quadCorners01.xy;
+        else if (vid == 1u) pix = quadCorners01.zw;
+        else if (vid == 2u) pix = quadCorners23.xy;
+        else                pix = quadCorners23.zw;
+        o.pixPx = pix;
+        o.spark = 0.0;
+    }
+    else
+    {
+        float4 seg = sparkSegments[instance - 1u];
+        float2 style = sparkStyles[instance - 1u].xy;
+        float halfLen = max(length(seg.zw), 0.001);
+        float2 axis = seg.zw / halfLen;
+        float2 corner = float2((vid & 1u) ? 1 : -1, (vid & 2u) ? 1 : -1);
+        float2 offset = corner * (float2(halfLen, 0) + 3.0 * style.x + 1.0);
+        pix = seg.xy + axis * offset.x + float2(-axis.y, axis.x) * offset.y;
+        o.pixPx = offset;
+        o.spark = float3(halfLen, style);
+    }
 
     float2 ndc;
     ndc.x = (pix.x / viewportOriginSize.z) * 2.0 - 1.0;
     ndc.y = 1.0 - (pix.y / viewportOriginSize.w) * 2.0;
 
-    VSOut o;
     o.posH = float4(ndc, 0.0, 1.0);
-    o.pixPx = pix;
     return o;
 }
 
@@ -589,6 +608,27 @@ float4 PSMain(VSOut inp) : SV_TARGET
     if (masterOpacity <= 0.002)
     {
         return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    // Instance zero draws the cursor and trail. Each spark shades only its own
+    // small quad, with no particle loop in the full ribbon's pixel shader.
+    [branch]
+    if (inp.spark.x > 0.0)
+    {
+        float2 q = inp.pixPx;
+        float radius = inp.spark.y;
+        // Soft asymmetric dashes with a rounded highlight and a feathered wake.
+        float2 axes = float2(inp.spark.x + radius, radius + 0.45);
+        q.x += 0.18 * inp.spark.x;
+        q.x *= q.x < 0.0 ? 1.08 : 0.94;
+        float2 uv = q / axes;
+        float core = 1.0 - smoothstep(0.0, 1.0, dot(uv, uv));
+        float2 haloUV = q / (axes + 1.7 * radius);
+        float halo = 1.0 - smoothstep(0.0, 1.0, dot(haloUV, haloUV));
+        float alpha = (0.74 * core + 0.26 * halo) * inp.spark.z * masterOpacity;
+        float3 tint = lerp(trailEdgeColor.rgb, trailCoreColor.rgb, 0.48);
+        float3 rgb = lerp(tint, float3(1,1,1), 0.28 + 0.65 * core);
+        return float4(rgb * alpha, alpha);
     }
 
     float2 pix = inp.pixPx;

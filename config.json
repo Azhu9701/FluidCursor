@@ -20,6 +20,7 @@
   "physicsMotionBlur": false,
   "hideTrayIcon": false,
   "glowStrength": 0.18,
+  "sparkParticles": true,
   "autoHideDelaySec": 0.00,
   "maxTrailNodes": 48,
   "customColor": "#DCE4F0",

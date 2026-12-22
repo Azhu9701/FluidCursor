@@ -264,6 +264,7 @@ void SettingsUI::CreateControls(HWND hwnd) {
     cmbTrailStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 360, 84, 148, 180, IDC_CMB_TRAIL_STYLE, fontRegular_);
     const wchar_t* tStyles[] = { L"液态彗星流光", L"霓虹辉光丝带", L"osu! 光点尾迹", L"极细轻盈丝线", L"流体虹彩涡流" };
     for (const wchar_t* s : tStyles) SendMessageW(cmbTrailStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    addEffect(L"火花粒子", &AppConfig::sparkParticles);
 
     addCtrl(L"STATIC", L"自定义调色（点击自动启用自定义主题）", SS_LEFT, 32, 138, 260, 18, 0, fontRegular_);
     btnColorMain_   = addCtrl(L"BUTTON", L"主体色", BS_OWNERDRAW | WS_TABSTOP, 32, 160, 152, 24, IDC_BTN_COLOR_MAIN, fontRegular_);

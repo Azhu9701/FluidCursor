@@ -363,6 +363,7 @@ bool ConfigManager::Load() {
     ExtractJsonBool(content, "physicsMotionBlur", config_.physicsMotionBlur);
     ExtractJsonBool(content, "hideTrayIcon", config_.hideTrayIcon);
     ExtractJsonFloat(content, "glowStrength", config_.glowStrength);
+    ExtractJsonBool(content, "sparkParticles", config_.sparkParticles);
     ExtractJsonFloat(content, "autoHideDelaySec", config_.autoHideDelaySec);
     ExtractJsonInt(content, "maxTrailNodes", config_.maxTrailNodes);
     ExtractJsonString(content, "customColor", config_.customColorHex);
@@ -433,6 +434,7 @@ bool ConfigManager::Save() const {
     ofs << "  \"physicsMotionBlur\": " << (config_.physicsMotionBlur ? "true" : "false") << ",\n";
     ofs << "  \"hideTrayIcon\": " << (config_.hideTrayIcon ? "true" : "false") << ",\n";
     ofs << "  \"glowStrength\": " << config_.glowStrength << ",\n";
+    ofs << "  \"sparkParticles\": " << (config_.sparkParticles ? "true" : "false") << ",\n";
     ofs << "  \"autoHideDelaySec\": " << config_.autoHideDelaySec << ",\n";
     ofs << "  \"maxTrailNodes\": " << config_.maxTrailNodes << ",\n";
     ofs << "  \"customColor\": \"" << config_.customColorHex << "\",\n";

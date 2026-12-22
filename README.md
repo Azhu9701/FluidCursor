@@ -86,6 +86,7 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 | `physicsMotionBlur` | `false` | 启用物理运动模糊模式（直接按上一帧到当前帧位移长度与帧间隔计算拖尾） |
 | `hideTrayIcon` | `false` | 隐藏系统托盘图标（可按 `Ctrl + Alt + S` 或再次运行 `FluidCursor.exe` 唤出设置） |
 | `glowStrength` | `0.18` | 柔光外晕强度（`0.0` ~ `1.0`） |
+| `sparkParticles` | `true` | 火花粒子。高速移动时，柔和的短光痕沿拖尾两侧散开，随拖尾时长衰减，最多同时显示 32 颗。可在设置的「外观与高速特效」中单独开关。 |
 | `autoHideDelaySec` | `0.0` | 静止自动隐藏延迟（秒，`0` 为关闭，如 `3.0` 表示无操作 3 秒平滑渐隐） |
 | `maxTrailNodes` | `48` | 轨迹样条节点上限（`12` ~ `128`，调高可消除快甩弧线段落感，低配核显可调低降负载） |
 | `customColor` | `"#DCE4F0"` | 自定义模式（`preset: "custom"`）指针主体 HEX 颜色 |

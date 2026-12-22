@@ -3,6 +3,7 @@
 #include "config.h"
 #include "cursor_guard.h"
 #include <deque>
+#include <random>
 #include <vector>
 #include <cstdint>
 
@@ -13,6 +14,12 @@ struct TrailNode {
     float y = 0.0f;       // Virtual screen physical pixel Y
     float radius = 0.0f;  // Physical pixel radius at this node
     float alpha = 0.0f;   // Normalized intensity [0..1]
+};
+
+struct SparkStreak {
+    float x, y;       // Center in virtual-screen pixels
+    float dx, dy;     // Half-length along the current velocity
+    float radius, alpha;
 };
 
 struct MotionSnapshot {
@@ -41,6 +48,7 @@ struct MotionSnapshot {
 
     // Resampled smooth centripetal Catmull-Rom ribbon nodes (index 0 = head, back = tail)
     std::vector<TrailNode> trail;
+    std::vector<SparkStreak> sparks;
 
     // Axis-aligned bounding box covering cursor + trail + glow (used for monitor culling & scissor)
     float minX = 0.0f;
@@ -68,6 +76,7 @@ struct MotionSnapshot {
 class MotionEngine {
 public:
     static constexpr size_t kMaxShaderTrailPoints = 128;
+    static constexpr size_t kMaxSparks = 32;
     // Standard upper-left pointer orientation (-116 deg in screen Y-down coords)
     static constexpr float kRestAngleRad = -2.0245819f;
 
@@ -117,6 +126,18 @@ private:
 
     std::deque<RawSample> speedWindow_;
     std::deque<ControlPoint> pathPoints_;
+
+    struct Spark {
+        float x, y, vx, vy; // Initial position and velocity in physical pixels
+        float dx, dy;       // Tangent-aligned half-length, independent of sideways drift
+        double birth;
+        float lifetime, radius, brightness;
+    };
+    void UpdateSparks(double nowSec, float dt, const AppConfig& cfg, MotionSnapshot& snap);
+    std::minstd_rand sparkRng_{2026};
+    std::vector<Spark> sparks_;
+    float emissionCarry_ = 0.0f;
+    float nextEmission_ = 1.0f;
 
     bool initialized_ = false;
     double lastStepSec_ = 0.0;
