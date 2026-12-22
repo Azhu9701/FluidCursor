@@ -259,6 +259,7 @@ void SettingsUI::CreateControls(HWND hwnd) {
     cmbCursorStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 196, 84, 152, 160, IDC_CMB_CURSOR_STYLE, fontRegular_);
     const wchar_t* cStyles[] = { L"Skydive 圆角无柄", L"经典带柄锐角", L"osu! 圆环准星", L"极简悬浮光点" };
     for (const wchar_t* s : cStyles) SendMessageW(cmbCursorStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    addEffect(L"空间斩击", &AppConfig::slashEffect);
 
     cmbTrailStyle_ = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 360, 84, 148, 180, IDC_CMB_TRAIL_STYLE, fontRegular_);
     const wchar_t* tStyles[] = { L"液态彗星流光", L"霓虹辉光丝带", L"osu! 光点尾迹", L"极细轻盈丝线", L"流体虹彩涡流" };

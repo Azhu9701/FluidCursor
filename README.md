@@ -76,6 +76,7 @@ A lightweight, GPU-accelerated Windows desktop cursor overlay built with native 
 | `arrowOpacity` | `0.94` | 静止指针不透明度（`0.20` ~ `1.0`） |
 | `morphStartSpeed` | `240.0` | 开始变形融入拖尾的速度阈值（逻辑 px/s，低于此值零尾迹） |
 | `morphFullSpeed` | `1050.0` | 完全融进拖尾的速度阈值（逻辑 px/s） |
+| `slashEffect` | `true` | 空间斩击。高速时高光沿轨迹向后延伸，随速度加宽，两侧柔和淡出。可在设置的「外观与高速特效」中单独开关。 |
 | `morphInMs` | `60.0` | 加速融入拖尾的过渡时间（毫秒） |
 | `morphOutMs` | `120.0` | 停下恢复指针的过渡时间（毫秒） |
 | `hideSystemArrow` | `true` | 是否接管并隐藏系统原生指针实现融合变形 |

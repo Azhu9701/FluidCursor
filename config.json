@@ -10,6 +10,7 @@
   "arrowOpacity": 0.94,
   "morphStartSpeed": 240.00,
   "morphFullSpeed": 1050.00,
+  "slashEffect": true,
   "morphInMs": 60.00,
   "morphOutMs": 120.00,
   "hideSystemArrow": true,

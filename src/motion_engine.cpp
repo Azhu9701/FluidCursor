@@ -643,6 +643,10 @@ MotionSnapshot MotionEngine::Step(
     snap.morph = morph_;
     snap.arrowAngle = renderAngle_;
     snap.speedDip = smoothSpeedDip_;
+    if (cfg.slashEffect && snap.trail.size() >= 2) {
+        snap.slash = SmoothStep(cfg.morphFullSpeed * 0.75f, cfg.morphFullSpeed * 2.75f, smoothSpeedDip_)
+                   * SmoothStep(0.12f, 0.70f, morph_);
+    }
     // The closing fingers provide press feedback. Keep the palm fixed even
     // during a quick reversal, and retain the click ripple for both hands.
     const float normalScale = clickScale_ * shapeBreathScale;

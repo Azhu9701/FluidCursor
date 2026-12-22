@@ -99,6 +99,7 @@ private:
         float arrowShadowColor[4];
         float trailCoreColor[4];
         float trailEdgeColor[4];
+        float slashParams[4];
         float trailNodes[MotionEngine::kMaxShaderTrailPoints][4];
     };
 

@@ -4,7 +4,7 @@
 
 namespace fc {
 
-// Split into three string literals to stay well below MSVC's 16 KB single-literal limit.
+// Split into string literals to stay below MSVC's 16 KB single-literal limit.
 inline constexpr const char* kFluidCursorHLSL_Part1 = R"HLSL(
 cbuffer FrameCB : register(b0)
 {
@@ -24,6 +24,7 @@ cbuffer FrameCB : register(b0)
     float4 arrowShadowColor;   // rgba
     float4 trailCoreColor;     // rgba
     float4 trailEdgeColor;     // rgba
+    float4 slashParams;        // xy = unit tangent, z = blade intensity
 
     float4 trailNodes[128];    // xy = local px, z = radius px, w = normalized alpha [0..1]
 };
@@ -552,6 +553,35 @@ float EvalUnifiedCursorSDF(
 }
 )HLSL";
 
+inline constexpr const char* kSlashHLSL = R"HLSL(
+float BladeCoverage(float distancePx, float radius, float alpha, float dpi)
+{
+    // Soft center and feathered shoulders follow the local trail width. Keep a
+    // subpixel floor only at the thin end of the taper.
+    float width = max(0.42 * dpi, radius * lerp(0.32, 0.97, slashParams.z));
+    float profile = 1.0 - smoothstep(0.0, width + 0.35, distancePx);
+    return profile * sqrt(saturate(alpha));
+}
+
+// Round the leading edge inside the cursor. Only the trailing half stretches
+// along the tangent, merging back into the curved spline's highlight.
+float4 SlashLight(float2 rel, float blade, float radius, float dpi)
+{
+    float2 axis = slashParams.xy;
+    float along = dot(rel, axis);
+    float across = dot(rel, float2(-axis.y, axis.x));
+    float scale = min(radius, 7.0 * dpi);
+    float2 q = float2(along / (along < 0.0 ? 1.85 : 0.84), across / 0.63) / scale;
+    float d2 = dot(q, q);
+    float highlight = 1.0 - smoothstep(0.0, 1.0, d2);
+    float glow = 1.0 - smoothstep(0.0, 2.2, d2);
+    float core = max(blade, highlight);
+    float a = (0.86 * core + 0.14 * glow) * slashParams.z;
+    float3 rgb = lerp(trailCoreColor.rgb, float3(1,1,1), 0.30 + 0.65 * core);
+    return float4(rgb * a, a);
+}
+)HLSL";
+
 inline constexpr const char* kFluidCursorHLSL_Part3 = R"HLSL(
 float4 PSMain(VSOut inp) : SV_TARGET
 {
@@ -634,6 +664,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
     float dTrailNear = 1e6;
     float trailNearAlpha = 0.0;
     float fluidPhase = 0.0;
+    float blade = 0.0;
 
     float aaTrail = max(0.85, 0.95 * dpi);
     float glowScale = (trailStyle == 1) ? 2.15 : ((trailStyle == 4) ? 2.35 : ((trailStyle == 3) ? 0.85 : 1.35));
@@ -662,6 +693,11 @@ float4 PSMain(VSOut inp) : SV_TARGET
             for (int i = 0; i < nBeads; ++i)
             {
                 float4 nd = trailNodes[i];
+                if (slashParams.z > 0.0 && i + 1 < nBeads)
+                {
+                    float spine = sdSegment(pix, nd.xy, trailNodes[i + 1].xy);
+                    blade = max(blade, BladeCoverage(spine, nd.z * 0.65, nd.w, dpi));
+                }
                 float beadR = nd.z * 1.05;
                 float2 dp = pix - nd.xy;
                 float maxR = beadR + glowRadius + aaTrail;
@@ -721,6 +757,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 float aSeg = lerp(nA.w, nB.w, h);
                 float2 perpVec = pa - ba * h;
                 float dRaw = length(perpVec);
+                if (slashParams.z > 0.0)
+                    blade = max(blade, BladeCoverage(dRaw, rSeg, aSeg, dpi));
 
                 if (trailStyle == 4)
                 {
@@ -850,6 +888,14 @@ float4 PSMain(VSOut inp) : SV_TARGET
         outA = bodyA + outA * (1.0 - bodyA);
     }
 
+    [branch]
+    if (slashParams.z > 0.0)
+    {
+        float4 light = SlashLight(rel, blade, rHead, dpi);
+        outRGB = light.rgb + outRGB * (1.0 - light.a);
+        outA = light.a + outA * (1.0 - light.a);
+    }
+
     // Layer D: Refined contrast rim around resting cursor shape
     if (nearHead && rimPresence > 0.005)
     {
@@ -893,6 +939,7 @@ inline std::string GetFluidCursorHLSL() {
     std::string src(kFluidCursorHLSL_Part1);
     src += kGrabHLSL;
     src += kFluidCursorHLSL_Part2;
+    src += kSlashHLSL;
     src += kFluidCursorHLSL_Part3;
     return src;
 }

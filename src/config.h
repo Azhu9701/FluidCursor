@@ -62,6 +62,7 @@ struct AppConfig {
     // Velocity-driven morph tuning (logical DIPs/sec)
     float morphStartSpeed = 240.0f; // Below this: crisp cursor with zero trail
     float morphFullSpeed = 1050.0f; // Above this: fully morphed into fluid trail
+    bool slashEffect = true;  // Fine blade core and directional flare during fast swipes
     float morphInMs = 60.0f;        // Fluid centroid melt into trail on swipe
     float morphOutMs = 120.0f;      // Smooth, natural bloom back on stop
 
