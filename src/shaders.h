@@ -139,23 +139,19 @@ float sdGrabShape(float2 rel, float L, float grip)
                              lerp(float2(0.360, -0.321), float2(0.260, -0.187), grip)) - 0.074;
     float fingers = min(min(index, middle), min(ring, little));
     float hand = smin(palm, fingers, 0.058);
-    float2 thumbTip = lerp(float2(-0.523, -0.123), float2(-0.327, -0.008), grip);
-    float thumb = sdSegment(p, float2(-0.175, 0.219 - 0.040 * grip), thumbTip) - 0.095;
+    // Fold the thumb behind the fingers before the knuckles close.
+    // Both ends finish inside the palm, with no exposed thumb seam.
+    float tuck = smoothstep(0.08, 0.93, grip);
+    float2 thumbTip = lerp(float2(-0.523, -0.123), float2(-0.102, 0.032), tuck);
+    float2 thumbBase = lerp(float2(-0.175, 0.219), float2(-0.130, 0.150), tuck);
+    float thumb = sdSegment(p, thumbBase, thumbTip) - 0.095;
     hand = smin(hand, thumb, 0.078);
 
-    // The folded thumb crosses the palm as the fingertips tuck in.
-    float curl = smoothstep(0.32, 1.0, grip);
-    float2 tip = lerp(thumbTip, float2(-0.137, -0.039), curl);
-    float2 fold = p - tip;
-    fold.y += 0.13 * fold.x;
-    fold.x = max(fold.x, 0.0);
-    float crease = abs(length(fold) - 0.085);
-    if (fold.y > 0.0 && p.x < -0.215)
-        crease = length(float2(p.x + 0.215, fold.y - 0.085));
-    hand = max(hand, 0.014 - crease - 0.14 * (1.0 - curl) * (1.0 - curl));
-    float spaces = min(abs(p.x - 0.023), abs(p.x - 0.183));
-    float grooves = length(float2(spaces, max(0.0, p.y + 0.131)));
-    hand = max(hand, 0.006 - grooves - 0.125 * (1.0 - curl));
+    float curl = smoothstep(0.30, 1.0, grip);
+    float groove1 = length(float2(p.x + 0.149, max(0.0, p.y + 0.142)));
+    float groove2 = length(float2(p.x - 0.023, max(0.0, p.y + 0.161)));
+    float groove3 = length(float2(p.x - 0.183, max(0.0, p.y + 0.109)));
+    hand = max(hand, 0.008 - min(groove1, min(groove2, groove3)) - 0.125 * (1.0 - curl));
     return hand * L;
 }
 )HLSL";
