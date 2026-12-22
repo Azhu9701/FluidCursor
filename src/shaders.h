@@ -537,13 +537,17 @@ float4 PSMain(VSOut inp) : SV_TARGET
     {
         float2 q = inp.pixPx;
         float radius = inp.spark.y;
-        float d = length(float2(max(abs(q.x) - inp.spark.x, 0.0), q.y));
-        float tail = saturate(0.5 + 0.5 * q.x / inp.spark.x);
-        float core = 1.0 - smoothstep(0.0, radius * (0.68 + tail * 0.65) + 0.55, d);
-        float halo = 1.0 - smoothstep(0.0, 3.0 * radius + 0.8, d);
-        float alpha = saturate(core + 0.30 * halo) * inp.spark.z * masterOpacity;
-        float3 tint = lerp(trailEdgeColor.rgb, trailCoreColor.rgb, 0.52);
-        float3 rgb = lerp(tint, float3(1,1,1), core * (0.38 + 0.6 * tail));
+        // Soft asymmetric dashes with a rounded highlight and a feathered wake.
+        float2 axes = float2(inp.spark.x + radius, radius + 0.45);
+        q.x += 0.18 * inp.spark.x;
+        q.x *= q.x < 0.0 ? 1.08 : 0.94;
+        float2 uv = q / axes;
+        float core = 1.0 - smoothstep(0.0, 1.0, dot(uv, uv));
+        float2 haloUV = q / (axes + 1.7 * radius);
+        float halo = 1.0 - smoothstep(0.0, 1.0, dot(haloUV, haloUV));
+        float alpha = (0.74 * core + 0.26 * halo) * inp.spark.z * masterOpacity;
+        float3 tint = lerp(trailEdgeColor.rgb, trailCoreColor.rgb, 0.48);
+        float3 rgb = lerp(tint, float3(1,1,1), 0.28 + 0.65 * core);
         return float4(rgb * alpha, alpha);
     }
 

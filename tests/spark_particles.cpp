@@ -31,6 +31,8 @@ int main() {
                 assert(swipe.sparks.size() <= fc::MotionEngine::kMaxSparks);
                 for (const auto& s : swipe.sparks) {
                     assert(s.dx < 0 && s.x <= x);
+                    assert(std::abs(s.dy) < 0.01f);
+                    assert(std::abs(s.y) <= 1.05f * cfg.trailWidth * dpi);
                     assert(s.x >= swipe.minX && s.x <= swipe.maxX);
                     assert(s.y >= swipe.minY && s.y <= swipe.maxY);
                     assert(s.alpha >= 0 && s.alpha <= 1);

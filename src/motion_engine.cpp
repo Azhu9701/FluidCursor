@@ -302,26 +302,49 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
     const float dy = headY_ - prevFrameY_;
     const float dist = std::hypot(dx, dy);
     const float heat = SmoothStep(cfg.morphFullSpeed, 1.90f * cfg.morphFullSpeed, smoothSpeedDip_);
-    if (heat > 0.0f && dist > 0.5f && !snap.trail.empty()) {
-        const float ux = dx / dist, uy = dy / dist;
+    constexpr float drag = 14.0f;
+    if (heat > 0.0f && dist > 0.5f && snap.trail.size() >= 2) {
         auto random01 = [this]() { return std::generate_canonical<float, 24>(sparkRng_); };
-        // Accumulate emissions per second. Distribute births along this frame's
-        // displacement so a 60 Hz swipe doesn't leave clumps at the sample points.
-        const float budget = heat * 144.0f * dt;
+        const float band = std::clamp(cfg.trailWidth * 1.05f, 4.5f, 14.0f) * snap.dpiScale;
+        const float duration = cfg.physicsMotionBlur
+            ? std::clamp(dt * 3.2f * (cfg.trailDurationMs / 175.0f), 0.018f, 0.24f)
+            : cfg.trailDurationMs * 0.001f;
+        const float budget = heat * 208.0f * dt;
         emissionCarry_ += budget;
         while (emissionCarry_ >= 1.0f) {
             emissionCarry_ -= 1.0f;
             if (sparks_.size() >= kMaxSparks) continue;
-            float lag = std::clamp(emissionCarry_ / budget, 0.0f, 1.0f);
-            float back = (150.0f + 360.0f * random01()) * snap.dpiScale;
-            float side = (100.0f + 360.0f * random01()) * snap.dpiScale;
-            if (random01() < 0.5f) side = -side;
+            // Walk the rendered curve back to the birth point. A straight chord
+            // between frames would put sparks inside corners on sharp turns.
+            const float lag = std::clamp(emissionCarry_ / budget, 0.0f, 1.0f);
+            float remaining = dist * lag;
+            float x = headX_, y = headY_, ux = dx / dist, uy = dy / dist;
+            for (size_t i = 1; i < snap.trail.size(); ++i) {
+                const auto& a = snap.trail[i - 1];
+                const auto& b = snap.trail[i];
+                const float len = std::hypot(a.x - b.x, a.y - b.y);
+                if (len < 0.001f) continue;
+                ux = (a.x - b.x) / len;
+                uy = (a.y - b.y) / len;
+                x = a.x - ux * std::min(remaining, len);
+                y = a.y - uy * std::min(remaining, len);
+                if (remaining <= len) break;
+                remaining -= len;
+            }
+            // Exponential drag bounds the total lateral displacement to one
+            // band. The glint stays aligned with the path as it drifts outward.
+            float lane = band * (0.28f + 0.72f * random01());
+            if (random01() < 0.5f) lane = -lane;
+            const float side = lane * 0.78f * drag;
+            const float back = (28.0f + 52.0f * random01()) * snap.dpiScale;
+            const float halfLen = (0.95f + 1.9f * random01()) * snap.dpiScale;
+            const float lifetime = std::min(0.20f, duration * (0.58f + 0.37f * random01()));
             sparks_.push_back({
-                headX_ - dx * lag, headY_ - dy * lag,
+                x - uy * lane * 0.22f, y + ux * lane * 0.22f,
                 -ux * back - uy * side, -uy * back + ux * side,
-                nowSec - dt * lag, 0.12f + 0.14f * random01(),
-                (0.55f + 0.65f * random01()) * snap.dpiScale,
-                (0.72f + 0.28f * random01()) * std::sqrt(heat)
+                -ux * halfLen, -uy * halfLen, nowSec - dt * lag, lifetime,
+                (0.62f + 0.62f * random01()) * snap.dpiScale,
+                (0.66f + 0.34f * random01()) * std::sqrt(heat)
             });
         }
     } else {
@@ -329,16 +352,16 @@ void MotionEngine::UpdateSparks(double nowSec, float dt, const AppConfig& cfg, M
     }
 
     // Exact solution of dv/dt = -drag * v. Wall-clock age handles dropped frames.
-    constexpr float drag = 7.5f;
     snap.sparks.reserve(sparks_.size());
     for (const auto& p : sparks_) {
         const float age = static_cast<float>(nowSec - p.birth);
         const float damp = std::exp(-drag * age);
         const float travel = (1.0f - damp) / drag;
         const float fade = 1.0f - SmoothStep(0.0f, p.lifetime, age);
+        const float stretch = 0.44f + 0.56f * damp;
         snap.sparks.push_back({
             p.x + p.vx * travel, p.y + p.vy * travel,
-            p.vx * damp * 0.007f, p.vy * damp * 0.007f,
+            p.dx * stretch, p.dy * stretch,
             p.radius * (0.5f + 0.5f * fade), p.brightness * fade
         });
     }

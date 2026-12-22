@@ -128,6 +128,7 @@ private:
 
     struct Spark {
         float x, y, vx, vy; // Initial position and velocity in physical pixels
+        float dx, dy;       // Tangent-aligned half-length, independent of sideways drift
         double birth;
         float lifetime, radius, brightness;
     };

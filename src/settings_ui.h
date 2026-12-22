@@ -3,6 +3,7 @@
 #include "config.h"
 #include <Windows.h>
 #include <functional>
+#include <vector>
 
 namespace fc {
 
@@ -71,6 +72,11 @@ private:
     HWND cmbPreset_ = nullptr;
     HWND cmbCursorStyle_ = nullptr;
     HWND cmbTrailStyle_ = nullptr;
+    struct EffectControl {
+        HWND check;
+        bool AppConfig::* flag;
+    };
+    std::vector<EffectControl> effects_;
     HWND btnColorMain_ = nullptr;
     HWND btnColorAccent_ = nullptr;
     HWND btnColorTrail_ = nullptr;
