@@ -348,6 +348,7 @@ bool ConfigManager::Load() {
     ExtractJsonFloat(content, "arrowOpacity", config_.arrowOpacity);
     ExtractJsonFloat(content, "morphStartSpeed", config_.morphStartSpeed);
     ExtractJsonFloat(content, "morphFullSpeed", config_.morphFullSpeed);
+    ExtractJsonBool(content, "slashEffect", config_.slashEffect);
     ExtractJsonFloat(content, "morphInMs", config_.morphInMs);
     ExtractJsonFloat(content, "morphOutMs", config_.morphOutMs);
     ExtractJsonBool(content, "hideSystemArrow", config_.hideSystemArrow);
@@ -416,6 +417,7 @@ bool ConfigManager::Save() const {
     ofs << "  \"arrowOpacity\": " << config_.arrowOpacity << ",\n";
     ofs << "  \"morphStartSpeed\": " << config_.morphStartSpeed << ",\n";
     ofs << "  \"morphFullSpeed\": " << config_.morphFullSpeed << ",\n";
+    ofs << "  \"slashEffect\": " << (config_.slashEffect ? "true" : "false") << ",\n";
     ofs << "  \"morphInMs\": " << config_.morphInMs << ",\n";
     ofs << "  \"morphOutMs\": " << config_.morphOutMs << ",\n";
     ofs << "  \"hideSystemArrow\": " << (config_.hideSystemArrow ? "true" : "false") << ",\n";

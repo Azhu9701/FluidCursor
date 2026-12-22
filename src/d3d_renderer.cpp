@@ -721,6 +721,18 @@ void D3DRenderer::FillConstantBuffer(
     cb.trailEdgeColor[2] = theme.trailEdge.b;
     cb.trailEdgeColor[3] = theme.trailEdge.a;
 
+    // Use the spline tangent rather than the cursor's lagging recovery angle.
+    if (cfg.slashEffect && snap.slash > 0.0f && nodeCount >= 2) {
+        const float dx = snap.trail[0].x - snap.trail[1].x;
+        const float dy = snap.trail[0].y - snap.trail[1].y;
+        const float len = std::hypot(dx, dy);
+        if (len > 0.001f) {
+            cb.slashParams[0] = dx / len;
+            cb.slashParams[1] = dy / len;
+            cb.slashParams[2] = snap.slash;
+        }
+    }
+
     for (size_t i = 0; i < nodeCount; ++i) {
         cb.trailNodes[i][0] = snap.trail[i].x - originX;
         cb.trailNodes[i][1] = snap.trail[i].y - originY;
@@ -963,6 +975,7 @@ bool D3DRenderer::RenderVerificationSheet(const std::wstring& outPngPath, const 
             while (delta > 3.14159265f) delta -= 6.2831853f;
             while (delta < -3.14159265f) delta += 6.2831853f;
             snap.arrowAngle = MotionEngine::kRestAngleRad + delta * orientBlend;
+            snap.slash = (c == 3) ? 1.0f : (c == 2 ? 0.42f : 0.0f);
 
             if (m > 0.05f) {
                 const float trailLen = (c == 1) ? 75.0f : (c == 2 ? 150.0f : 210.0f);

@@ -26,6 +26,7 @@ struct MotionSnapshot {
     float morph = 0.0f;
     float arrowAngle = -2.02458f; // Radians; rest angle ~ -116 deg (upper-left)
     float speedDip = 0.0f;        // Smoothed speed in DIPs/sec
+    float slash = 0.0f;           // High-speed blade intensity [0..1]
     float clickScale = 1.0f;      // Combined click spring + subtle shape-switch breath scale
     float clickPulse = 0.0f;      // 0..1 expanding click ripple progress (0 = none)
     float clickX = 0.0f;
