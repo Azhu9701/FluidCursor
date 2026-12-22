@@ -577,6 +577,8 @@ float4 PSMain(VSOut inp) : SV_TARGET
     // 2. Evaluate tapered comet / neon / osu beads / fluid vortex trail field
     // ---------------------------------------------------------
     float trailCoreAlpha = 0.0;
+    // Zero on the centerline, one at the edge, independent of DPI and taper.
+    float crossTrail = 1.0;
     float trailGlowAlpha = 0.0;
     float dTrailNear = 1e6;
     float trailNearAlpha = 0.0;
@@ -615,6 +617,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 if (abs(dp.x) > maxR || abs(dp.y) > maxR) continue;
 
                 float dBead = length(dp) - beadR;
+                crossTrail = min(crossTrail, (dBead + beadR) / max(beadR, 0.5));
                 float cov = 1.0 - smoothstep(-aaTrail * 0.5, aaTrail * 1.1, dBead);
                 trailCoreAlpha = max(trailCoreAlpha, cov * nd.w);
 
@@ -682,6 +685,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
                 }
 
                 float dSeg = dRaw - rSeg;
+                crossTrail = min(crossTrail, dRaw / max(rSeg, 0.5));
                 float cov = 1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dSeg);
                 trailCoreAlpha = max(trailCoreAlpha, cov * aSeg);
 
@@ -726,10 +730,12 @@ float4 PSMain(VSOut inp) : SV_TARGET
         dynamicTrailEdge = lerp(trailEdgeColor.rgb, saturate(irid * 1.15), 0.85);
     }
 
-    // Retain a cool, theme-tinted tail and a contrasting edge on light desktops.
-    float3 whiteHot = lerp(trailCoreColor.rgb, float3(1, 1, 1), 0.90);
-    float localHeat = heat * lerp(0.40, 1.0, max(trailCoreAlpha, cursorCov));
-    dynamicTrailCore = lerp(dynamicTrailCore, whiteHot, localHeat);
+    // Expand the white center across the local ribbon as speed rises. Preserve
+    // the theme on the shoulders instead of washing out the full silhouette.
+    float profile = 1.0 - smoothstep(0.15 * heat, 0.32 + 0.68 * heat, crossTrail);
+    float3 shoulders = lerp(dynamicTrailCore, dynamicTrailEdge, 0.32 * heat);
+    float3 whiteHot = lerp(trailCoreColor.rgb, float3(1, 1, 1), 0.96);
+    dynamicTrailCore = lerp(shoulders, whiteHot, heat * profile);
     dynamicTrailEdge = lerp(dynamicTrailEdge, arrowShadowColor.rgb, heat * 0.52);
 
     float gradT = saturate((rel.y + cursorSize * 0.35) / max(cursorSize * 1.1, 1.0));
