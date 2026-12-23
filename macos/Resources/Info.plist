@@ -10,6 +10,8 @@
     <string>FluidCursor</string>
     <key>CFBundleIdentifier</key>
     <string>com.aiman.fluidcursor</string>
+    <key>CFBundleIconFile</key>
+    <string>FluidCursor</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

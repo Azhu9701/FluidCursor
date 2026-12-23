@@ -1,5 +1,7 @@
 # FluidCursor for macOS
 
+<img src="docs/icon-1024.png" width="180" alt="FluidCursor 图标">
+
 > 轻量、丝滑的 macOS 动态变形指针与流光拖尾。快速移动时圆角箭头顺滑融进流线彗星拖尾，停下来再自然舒展恢复为箭头。
 >
 > 这是 [lyfiiu/FluidCursor](https://github.com/lyfiiu/FluidCursor)（Windows / C++20 + D3D11 + DirectComposition）核心体验的 **macOS 原生移植版**：Swift + Metal 重写，运行时编译着色器，无 Electron、无 .NET。
@@ -88,6 +90,8 @@
 cd macos
 ./build.sh                    # 产物 build/FluidCursor.app（ad-hoc 签名）
 ```
+
+`./build.sh` 会把 `Resources/FluidCursor.icns` 打进 `.app` 的 `Resources/` 并写入 `Info.plist` 的 `CFBundleIconFile`；图标母版是 `docs/icon-1024.png`，可用 `swift tools/make_icon.swift <out.png>` 重新生成。
 
 自检与离屏预览（不需要真机交互）：
 

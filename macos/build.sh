@@ -9,6 +9,7 @@ APP="$BUILD_DIR/$APP_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Resources/FluidCursor.icns "$APP/Contents/Resources/FluidCursor.icns"
 
 echo "== compiling =="
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
