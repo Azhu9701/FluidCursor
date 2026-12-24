@@ -41,10 +41,20 @@ final class CursorHider {
         return Array(ids.prefix(Int(real)))
     }
 
+    /// CGDisplayHideCursor 是引用计数的：每次调用都要配一次 CGDisplayShowCursor 才恢复。
+    /// keepHidden() 每帧都调，如果无条件累加，跑久了挂起计数会涨到几十万，show() 时既卡顿
+    /// 又可能因为中途被系统重置而恢复失败。这里做去重 + 封顶：首次隐藏计 1 次；之后只有
+    /// 可见性探针报告光标又被系统显示出来时，才补一次（总数不超过 maxPending）。
+    static let maxPending = 32
+
     func hide() {
+        let visibleAgain = visibleFn?() ?? false
         for d in activeDisplays() {
-            CGDisplayHideCursor(d)
-            counts[d, default: 0] += 1
+            let pending = counts[d] ?? 0
+            if pending == 0 || (visibleAgain && pending < CursorHider.maxPending) {
+                CGDisplayHideCursor(d)
+                counts[d] = pending + 1
+            }
             if let fn = cgsHide {
                 _ = fn(d, true)
             }
@@ -70,12 +80,17 @@ final class CursorHider {
         return visibleFn?() ?? true
     }
 
+    /// 当前未配对的 CGDisplayHideCursor 挂起计数总和（诊断/自检用）
+    var pendingHideTotal: Int {
+        return counts.values.reduce(0, +)
+    }
+
     func show() {
         for d in activeDisplays() {
             if let fn = cgsHide {
                 _ = fn(d, false)
             }
-            let n = Swift.min(counts[d] ?? 0, 2_000_000)
+            let n = Swift.max(0, counts[d] ?? 0)
             var i = 0
             while i < n {
                 CGDisplayShowCursor(d)

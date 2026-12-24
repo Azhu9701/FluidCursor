@@ -112,7 +112,18 @@ final class StatusMenuController: NSObject {
     }
 
     @objc func restoreCursor() {
-        core?.hider.show()
+        guard let core = core else { return }
+        // 顺序有讲究：
+        // 1) 先关「隐藏系统箭头」并落盘（此刻还没暂停，热加载回调不会自动恢复特效）；
+        // 2) 再暂停特效停掉帧循环——否则下一帧 keepHidden() 会立刻把光标又藏回去；
+        // 3) 最后还原系统光标。
+        if core.config.hideSystemArrow {
+            var c = core.config
+            c.hideSystemArrow = false
+            core.saveConfig(c)
+        }
+        core.setPaused(true)
+        core.hider.show()
     }
 
     @objc func openAccessibility() {

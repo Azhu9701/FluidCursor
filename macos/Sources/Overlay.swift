@@ -98,16 +98,27 @@ final class OverlayController {
     }
 
     private var nilDrawables = 0
+    private var lastSignatures: [String] = []
+
+    /// 叠层依赖的屏幕参数指纹：displayID + 全局 frame + 缩放 + 是否主屏 + 屏序。
+    /// 只比 ID 集合会漏掉分辨率 / 缩放 / 主副屏排列变化（同一块屏换了缩放不会增删 ID）。
+    private func signature(of s: NSScreen, index: Int, mainID: CGDirectDisplayID) -> String {
+        let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
+        let f = s.frame
+        let scale = s.backingScaleFactor
+        return "\(id)|\(Int(f.origin.x.rounded())),\(Int(f.origin.y.rounded())),\(Int(f.width.rounded())),\(Int(f.height.rounded()))|\(String(format: "%.2f", scale))|\(id == mainID ? 1 : 0)|\(index)"
+    }
 
     func rebuildScreensIfNeeded(force: Bool = false) {
         let screens = NSScreen.screens
-        var ids: Set<CGDirectDisplayID> = []
-        for s in screens {
-            let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
-            ids.insert(id)
+        let mainID = CGMainDisplayID()
+        let sigs = screens.enumerated().map { signature(of: $0.element, index: $0.offset, mainID: mainID) }
+        guard force || sigs != lastSignatures else { return }
+        lastSignatures = sigs
+        for o in overlays {
+            o.window.orderOut(nil)
+            o.window.contentView = nil
         }
-        let existing = Set(overlays.map { $0.displayID })
-        guard force || existing != ids else { return }
         overlays = screens.map { ScreenOverlay(screen: $0, device: renderer.device) }
     }
 

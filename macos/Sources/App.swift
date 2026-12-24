@@ -67,6 +67,8 @@ final class FluidCore: NSObject {
             tap.installHotKey()
         }
 
+        installNotifications()
+
         ensureFrameTimer(1.0 / 60.0)
         writeStatus("driverStarted=true trusted=\(AXIsProcessTrusted())")
         if ProcessInfo.processInfo.arguments.contains("--debug") {
@@ -75,6 +77,20 @@ final class FluidCore: NSObject {
                 self.writeStatus("ticks=\(self.tickCount) renders=\(self.renderCount) idle=\(self.lastSnapshot.isIdle) active=\(self.lastActive) hidden=\(self.hider.hidden) cursorVisibleAfterHide=\(self.hider.lastVisibleAfterHide) morph=\(String(format: "%.2f", self.lastSnapshot.morph))")
             }
             RunLoop.main.add(st, forMode: .common)
+        }
+    }
+
+    /// 全局快捷键 ⌃⌥M：InputTap 的 Carbon 回调只负责对 .fluidTogglePause 发通知，
+    /// 必须在这里注册观察者才会真正调用 togglePause()。
+    /// 屏幕参数变化（分辨率 / 缩放 / 主副屏排列 / 热插拔）：强制重建叠层。
+    func installNotifications() {
+        NotificationCenter.default.addObserver(self, selector: #selector(onTogglePauseNotification),
+                                               name: .fluidTogglePause, object: nil)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.overlay?.rebuildScreensIfNeeded(force: true)
+            if self.showArrow { self.hider.hide() }
         }
     }
 
@@ -173,6 +189,10 @@ final class FluidCore: NSObject {
     }
 
     // MARK: Pause / config
+    @objc private func onTogglePauseNotification() {
+        DispatchQueue.main.async { [weak self] in self?.togglePause() }
+    }
+
     func togglePause() { setPaused(!paused) }
 
     func setPaused(_ p: Bool) {

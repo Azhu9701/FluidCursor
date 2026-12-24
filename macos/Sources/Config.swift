@@ -238,7 +238,10 @@ struct AppConfig {
 }
 
 final class ConfigStore {
+    /// 仅测试用：指向临时目录，避免验证 watcher 时动到真实配置
+    static var supportDirOverride: URL?
     static var supportDir: URL {
+        if let o = supportDirOverride { return o }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         return base.appendingPathComponent("FluidCursor", isDirectory: true)
@@ -247,6 +250,7 @@ final class ConfigStore {
 
     private(set) var config = AppConfig()
     private var source: DispatchSourceFileSystemObject?
+    private var fileSource: DispatchSourceFileSystemObject?
     private var onChange: ((AppConfig) -> Void)?
 
     func start(onChange: @escaping (AppConfig) -> Void) {
@@ -258,6 +262,14 @@ final class ConfigStore {
         }
         config = load()
         watchDirectory()
+        watchFile()
+    }
+
+    /// 读盘并把最新配置广播出去（目录事件 / 文件事件共用）
+    private func reloadAndNotify() {
+        let reloaded = load()
+        self.config = reloaded
+        self.onChange?(reloaded)
     }
 
     private func writeTemplate() {
@@ -320,17 +332,45 @@ final class ConfigStore {
         guard fd >= 0 else { return }
         let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write], queue: .main)
         src.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            let reloaded = self.load()
-            self.config = reloaded
-            self.onChange?(reloaded)
+            self?.reloadAndNotify()
         }
         src.setCancelHandler { close(fd) }
         src.resume()
         source = src
     }
 
+    /// 监听 config.json 文件本身：只盯目录 vnode 时，编辑器对已存在文件的原地写入
+    /// （write(2) / truncate 后写入）不会改变目录项，事件不会到达。文件级 vnode
+    /// 能收到 .write / .extend；原子替换（tmp + rename）则表现为旧 inode 的
+    /// .delete / .rename / .link，收到后要把监听重挂到新文件上。
+    private func watchFile() {
+        if fileSource != nil {
+            fileSource?.cancel()
+            fileSource = nil
+        }
+        let path = ConfigStore.fileURL.path
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+                                                             eventMask: [.write, .extend, .delete, .rename, .link],
+                                                             queue: .main)
+        src.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let events = src.data
+            let replaced = !events.intersection([.delete, .rename, .link]).isEmpty
+            self.reloadAndNotify()
+            if replaced {
+                // 原子替换后旧 fd 指向已删除 inode，重挂到新文件
+                self.watchFile()
+            }
+        }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        fileSource = src
+    }
+
     deinit {
         source?.cancel()
+        fileSource?.cancel()
     }
 }
